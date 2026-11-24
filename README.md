@@ -51,9 +51,13 @@ use `bun run vet <verb>`.
 | `vet flows --maestro <dir>` | Write the flows as Maestro YAML, for iOS and Android |
 | `vet test [<file>...]` | Unit and property tests |
 | `vet proof` | `affected`, then `.vet/proof/proof.md` and screenshots for the PR |
-| `vet gate` | Everything; run before a PR is ready |
+| `vet gate` | Everything, from cold (fresh web server, no `.vet/*tsbuildinfo`); run before a PR is ready |
 | `vet server [stop]` | The warm web server vet reuses |
 | `vet note "<text>"` | Log tooling friction to `.vet/notes.md` |
+
+`affected`, `proof` and `gate` first check the app for merge conflicts: a file git still holds as
+unmerged, or a line starting with `<<<<<<< ` or `>>>>>>> ` in any tracked or untracked text file
+that isn't ignored. Either fails the run at once, naming the files, before anything else runs.
 
 `--json` prints a machine-readable report on every verb; every run also writes
 `.vet/last-<verb>.json`. Exit codes: 0 pass, 1 a check failed, 2 vet itself could not run.

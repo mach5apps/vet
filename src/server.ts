@@ -16,10 +16,25 @@ async function answers(url: string): Promise<boolean> {
   }
 }
 
-/** Starts the server unless one answers already. Returns its URL and whether it was already warm. */
-export async function ensureServer(cfg: Loaded, log: (s: string) => void): Promise<{ url: string; warm: boolean }> {
+/**
+ * Starts the server unless one answers already. Returns its URL and whether it was already warm.
+ * `fresh` (for the gate) never reuses one: a warm server may hold a bundle from before a merge or a
+ * checkout its watcher missed, or belong to another checkout on the same port.
+ */
+export async function ensureServer(cfg: Loaded, log: (s: string) => void, opts: { fresh?: boolean } = {}): Promise<{ url: string; warm: boolean }> {
   const url = serverUrl(cfg);
-  if (await answers(url + (cfg.web.ready ?? '/'))) return { url, warm: true };
+  const ready = url + (cfg.web.ready ?? '/');
+  if (opts.fresh) {
+    const stopped = stopServer(cfg);
+    if (stopped) log('stopped the warm web server, to bundle the tree as it is now');
+    const deadline = Date.now() + 15_000;
+    while ((await answers(ready)) && Date.now() < deadline) await Bun.sleep(250);
+    if (await answers(ready)) {
+      throw new Error(stopped
+        ? `The old web server still answers on ${url} after vet stopped it. Stop whatever holds port ${cfg.web.port}, then run again.`
+        : `Something vet did not start is serving ${url} (another checkout's dev server?). Stop it so vet can bundle this tree, then run again.`);
+    }
+  } else if (await answers(ready)) return { url, warm: true };
   mkdirSync(cfg.stateDir, { recursive: true });
   const out = openSync(join(cfg.stateDir, 'server.log'), 'w');
   const cmd = cfg.web.command.map((a) => a.replace('{port}', String(cfg.web.port)));
@@ -36,7 +51,7 @@ export async function ensureServer(cfg: Loaded, log: (s: string) => void): Promi
   writeFileSync(join(cfg.stateDir, 'server.pid'), String(p.pid));
   const deadline = Date.now() + 180_000;
   while (Date.now() < deadline) {
-    if (await answers(url + (cfg.web.ready ?? '/'))) return { url, warm: false };
+    if (await answers(ready)) return { url, warm: false };
     if (p.exitCode !== null) break;
     await Bun.sleep(500);
   }

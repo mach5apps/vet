@@ -1,7 +1,10 @@
-import { describe, expect, test } from 'bun:test';
-import { resolve } from 'node:path';
+import { afterAll, describe, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 
 import { loadConfig } from '../src/config';
+import { findConflicts } from '../src/conflicts';
 import { planFor } from '../src/plan';
 import { parseFlow, parseStep, toMaestro } from '../src/steps';
 
@@ -91,5 +94,94 @@ describe('the bin', () => {
     const r = Bun.spawnSync(['bun', resolve(import.meta.dir, '../bin/vet.ts'), 'help'], { cwd: '/' });
     expect(r.exitCode).toBe(0);
     expect(r.stdout.toString()).toContain('vet affected');
+  });
+});
+
+describe('merge conflicts', () => {
+  const bin = resolve(import.meta.dir, '../bin/vet.ts');
+  const made: string[] = [];
+  afterAll(() => {
+    for (const d of made) rmSync(d, { recursive: true, force: true });
+  });
+  const sh = (cwd: string, ...cmd: string[]) => Bun.spawnSync(cmd, { cwd, stdout: 'pipe', stderr: 'pipe' });
+  /** A throwaway repo holding a bare app with one committed source file. */
+  const repo = (files: Record<string, string>) => {
+    const dir = mkdtempSync(join(tmpdir(), 'vet-conflict-'));
+    made.push(dir);
+    const all: Record<string, string> = {
+      'vet.config.ts': "export default { sources: ['src'], web: { command: ['true'], port: 0 }, screens: {} };\n",
+      '.gitignore': '.vet/\nignored/\n',
+      'src/app/index.tsx': 'export const x = 1;\n',
+      ...files,
+    };
+    for (const [f, text] of Object.entries(all)) {
+      mkdirSync(dirname(join(dir, f)), { recursive: true });
+      writeFileSync(join(dir, f), text);
+    }
+    sh(dir, 'git', 'init', '-q', '-b', 'main');
+    sh(dir, 'git', 'add', '-A');
+    sh(dir, 'git', '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'start');
+    return dir;
+  };
+  const vet = (cwd: string, ...args: string[]) => {
+    const r = sh(cwd, 'bun', bin, ...args);
+    return { code: r.exitCode, out: r.stdout.toString() + r.stderr.toString() };
+  };
+  const marked = '<<<<<<< HEAD\nexport const a = 1;\n=======\nexport const a = 2;\n>>>>>>> main\n';
+
+  test('a committed conflict marker fails the gate, naming the file', () => {
+    const dir = repo({ 'src/app/_layout.tsx': marked });
+    const r = vet(dir, 'gate');
+    expect(r.code).toBe(1);
+    expect(r.out).toContain('src/app/_layout.tsx:1');
+    expect(r.out).toContain('src/app/_layout.tsx:5');
+    expect(r.out).toContain('FAIL gate');
+  });
+
+  test('affected and proof fail on it too, and --json says where', () => {
+    const dir = repo({ 'src/state/session.ts': marked });
+    expect(vet(dir, 'affected').code).toBe(1);
+    expect(vet(dir, 'proof').code).toBe(1);
+    const r = vet(dir, 'gate', '--json');
+    expect(JSON.parse(r.out).conflicts.markers).toEqual(['src/state/session.ts:1', 'src/state/session.ts:5']);
+  });
+
+  test('a clean tree passes the gate', () => {
+    const dir = repo({ 'docs/notes.md': 'a line with <<<<<<< in it\n=======\n' });
+    writeFileSync(join(dir, 'ignored.txt'), '');
+    mkdirSync(join(dir, 'ignored'));
+    writeFileSync(join(dir, 'ignored/stale.ts'), marked);
+    const r = vet(dir, 'gate');
+    expect(r.out).toContain('PASS gate');
+    expect(r.code).toBe(0);
+  });
+
+  test('an untracked file with markers counts', () => {
+    const dir = repo({});
+    writeFileSync(join(dir, 'src/new.ts'), marked);
+    expect(findConflicts(dir).markers).toEqual(['new.ts:1', 'new.ts:5'].map((f) => `src/${f}`));
+  });
+
+  test('a merge left unresolved is found both as unmerged and by its markers', () => {
+    const dir = repo({});
+    const commit = (msg: string) => sh(dir, 'git', '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', msg);
+    sh(dir, 'git', 'checkout', '-qb', 'other');
+    writeFileSync(join(dir, 'src/app/index.tsx'), 'export const x = 2;\n');
+    commit('other');
+    sh(dir, 'git', 'checkout', '-q', 'main');
+    writeFileSync(join(dir, 'src/app/index.tsx'), 'export const x = 3;\n');
+    commit('main');
+    sh(dir, 'git', 'merge', '-q', 'other');
+    const c = findConflicts(dir);
+    expect(c.unmerged).toEqual(['src/app/index.tsx']);
+    expect(c.markers.map((m) => m.split(':')[0])).toEqual(['src/app/index.tsx', 'src/app/index.tsx']);
+    const r = vet(dir, 'gate');
+    expect(r.code).toBe(1);
+    expect(r.out).toContain('unmerged in git: src/app/index.tsx');
+  });
+
+  test('only the app is searched when it sits inside a larger repo', () => {
+    const dir = repo({ 'other/broken.ts': marked });
+    expect(findConflicts(dir, join(dir, 'src'))).toEqual({ unmerged: [], markers: [] });
   });
 });
