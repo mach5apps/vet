@@ -12,13 +12,17 @@ between runs, jobs in parallel, and only the checks a change can affect.
 
 ## Use it in an app
 
-Install it from git, pinned to a tag (bun reads the repo's `bin` and its dependencies, Playwright
+Install it from git, tracking `main` (bun reads the repo's `bin` and its dependencies, Playwright
 and axe-core, come with it):
 
 ```sh
-bun add -d "@mach5apps/vet@github:mach5apps/vet#v0.1.1"
+bun add -d "@mach5apps/vet@github:mach5apps/vet#main"
 bunx playwright-core install chromium-headless-shell   # once per machine, if no Chromium is there
 ```
+
+The app's `bun.lock` pins the `main` commit it installed, so `bun install` (and
+`--frozen-lockfile`) keeps that commit. To take newer vet commits, run
+`bun update @mach5apps/vet` in the app, run its `vet gate`, and commit `bun.lock`.
 
 Add a `vet.config.ts` beside the app's `package.json` (Driftlight's: `vet.config.ts` at the repo root):
 
@@ -127,9 +131,9 @@ bun run check   # biome lint, tsc, bun test (about a second)
 ```
 
 `test/fixture/` is a tiny app the plan tests run against; give it a file when a test needs one.
-Check a change against a real app before tagging: in the app, point the dependency at your
-branch (`github:mach5apps/vet#<branch>`), `bun install`, and run its `vet gate`.
-
-To release: bump `version` in `package.json`, merge, tag the merge commit `v<version>`, push the
-tag, then bump the tag in each app's `package.json`. CI is manual-only (Actions → check → Run
-workflow), because the repo is private and runs are billed.
+Apps track `main`, so every merge to `main` is a release: the next `bun update @mach5apps/vet`
+in any app takes it. Check a change against a real app before merging: in the app, point the
+dependency at your branch (`github:mach5apps/vet#<branch>`), `bun install`, and run its
+`vet gate`; don't commit that pointer. Bump `version` in `package.json` when behaviour changes,
+so an app's `node_modules/@mach5apps/vet` says which vet it has. CI is manual-only (Actions →
+check → Run workflow), because the repo is private and runs are billed.
