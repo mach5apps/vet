@@ -1,0 +1,99 @@
+# vet
+
+Fast, scoped verification for Expo apps, made for agents. An agent changes a file, runs
+`vet affected`, and in a few seconds learns whether everything that change can reach still
+works: the type check, the tests that import it, and every screen and user flow it shows up in,
+opened in a real browser, screenshotted and checked for accessibility and layout.
+
+It keeps the ideas that made Exact's `verify` worth having (one step language for driving the
+app, a property search, per-screen layout and accessibility checks, a relaunch check, a
+friction log) and drops what made it slow: no Rust or wasm build, a warm dev server reused
+between runs, jobs in parallel, and only the checks a change can affect.
+
+## Use it in an app
+
+Add a `vet.config.ts` beside the app's `package.json` (Driftlight's: `mobile/vet.config.ts`):
+
+```ts
+import { defineConfig } from '@mach5apps/vet';
+
+export default defineConfig({
+  sources: ['src'],
+  aliases: { '@/': 'src/' },
+  typecheck: ['bunx', 'tsc', '--noEmit'],
+  tests: { files: ['test/**/*.test.ts'], command: ['bun', 'test'] },
+  web: { command: ['bunx', 'expo', 'start', '--web', '--port', '{port}'], port: 8081 },
+  screens: {
+    home: { route: '/', file: 'src/app/index.tsx', steps: ['see start'] },
+  },
+  flows: 'flows',
+});
+```
+
+Then, from the app's directory, `bun <path>/packages/vet/bin/vet.ts <verb>` (Driftlight:
+`bun run vet <verb>`).
+
+| Verb | What it does |
+| --- | --- |
+| `vet plan` | What `affected` would run, and why, without running it |
+| `vet affected` | Type check, plus the tests, screens and flows the change reaches (diff against `origin/main`) |
+| `vet screen <name>... \| --all` | Open screens, screenshot them, check them |
+| `vet drive "<step>"...` | Drive the app step by step, then check where it ends up |
+| `vet flows [<name>...]` | Run user flows on the web |
+| `vet flows --maestro <dir>` | Write the flows as Maestro YAML, for iOS and Android |
+| `vet test [<file>...]` | Unit and property tests |
+| `vet proof` | `affected`, then `.vet/proof/proof.md` and screenshots for the PR |
+| `vet gate` | Everything; run before a PR is ready |
+| `vet server [stop]` | The warm web server vet reuses |
+| `vet note "<text>"` | Log tooling friction to `.vet/notes.md` |
+
+`--json` prints a machine-readable report on every verb; every run also writes
+`.vet/last-<verb>.json`. Exit codes: 0 pass, 1 a check failed, 2 vet itself could not run.
+
+## Steps
+
+The same language drives `vet drive`, a screen's setup and a `.flow` file:
+
+```
+open /settings          tap start               tap "Light the lamp"
+see status              see status "Feeding"    gone give-up
+type goal 90            clock +25m              hide / show
+wait 500                reload                  state {"prefs":{"welcomed":true}}
+shot beacon-running
+```
+
+`clock` and `state` need two hooks in the app's dev build, on `window.__vet`: `clock.advance(ms)`
+and `patch(partial)` (Driftlight's: `mobile/src/state/store.ts`). A flow file starts with
+`# screens: a, b`, naming the screens it covers, so it runs when one of them is affected.
+
+## What a screen check finds
+
+- axe-core accessibility violations (WCAG 2.1 A and AA), contrast included. Serious and critical
+  ones fail; the rest are listed.
+- Text that does not fit its box, text running off the screen, a page that scrolls sideways.
+- Touch targets under 44×44 (listed, not failing).
+- Console errors and uncaught exceptions (failing).
+
+Rules named in the config's `allow` are listed but never fail a run.
+
+## How it decides what is affected
+
+It builds the import graph of the app's sources with Bun's transpiler (a few milliseconds),
+follows it backwards from every changed file, and runs:
+
+- the type check, if any source changed;
+- each test file that imports a changed file, directly or not;
+- each screen whose route file, or one of the `_layout` files around it, imports one;
+- each flow that covers an affected screen, or that changed itself.
+
+A change to a global file (`package.json`, `app.json`, `vet.config.ts`, `tsconfig.json`,
+`metro.config.js`, the lockfile) runs everything. Platform files count together: a change to
+`storage.web.ts` reaches whatever imports `./storage`.
+
+## Not yet
+
+- iOS and Android: `vet flows --maestro` writes the flows, but running them needs a Mac or a
+  device with Maestro. `clock` and `state` need a dev-build deep link there that isn't wired yet.
+- The largest text size (deferred with the post-1.0 accessibility epic).
+- Lint (Biome or `expo lint`) as a job.
+- Its own repository: it lives here until `mach5apps/vet` exists, then apps install it from git.

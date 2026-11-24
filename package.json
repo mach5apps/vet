@@ -1,0 +1,14 @@
+{
+  "name": "@mach5apps/vet",
+  "version": "0.1.0",
+  "description": "Fast, scoped verification for Expo apps, built for agents: check what a change touches, prove it on the real UI, gate before merge.",
+  "type": "module",
+  "private": true,
+  "bin": { "vet": "bin/vet.ts" },
+  "exports": { ".": "./src/index.ts" },
+  "dependencies": {
+    "axe-core": "4.11.0",
+    "playwright-core": "1.63.0"
+  },
+  "engines": { "bun": ">=1.2" }
+}

@@ -1,0 +1,66 @@
+// The per-screen checks Exact's verify made: accessibility (axe), contrast, text cut off or
+// pushed off screen, touch targets, and errors in the console.
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import type { Page } from 'playwright-core';
+
+export interface Finding {
+  rule: string;
+  level: 'error' | 'warn';
+  message: string;
+  /** What it is about: a test id, a selector or a text. */
+  where?: string;
+}
+
+const axeSource = () => readFileSync(createRequire(import.meta.url).resolve('axe-core/axe.min.js'), 'utf8');
+
+export async function checkScreen(page: Page, errors: string[]): Promise<Finding[]> {
+  const findings: Finding[] = errors.map((e) => ({ rule: 'console', level: 'error' as const, message: e.slice(0, 300) }));
+
+  await page.addScriptTag({ content: axeSource() });
+  const axe = (await page.evaluate(async () => {
+    // RN-web draws a page of divs; these rules judge the document, not what a person meets.
+    const r = await (window as any).axe.run(document, {
+      runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21aa'] },
+      rules: { 'html-has-lang': { enabled: false }, 'document-title': { enabled: false } },
+    });
+    return r.violations.map((v: any) => ({
+      id: v.id,
+      impact: v.impact,
+      help: v.help,
+      where: v.nodes.slice(0, 3).map((n: any) => n.target.join(' ')).join(', '),
+    }));
+  })) as { id: string; impact: string; help: string; where: string }[];
+  for (const v of axe) {
+    findings.push({ rule: v.id, level: v.impact === 'critical' || v.impact === 'serious' ? 'error' : 'warn', message: v.help, where: v.where });
+  }
+
+  const layout = (await page.evaluate(() => {
+    const out: { rule: string; message: string; where: string }[] = [];
+    const W = window.innerWidth;
+    const name = (el: Element) => el.getAttribute('data-testid') ?? (el.textContent ?? '').trim().slice(0, 40);
+    if (document.scrollingElement && document.scrollingElement.scrollWidth > W + 1) {
+      out.push({ rule: 'page-scrolls-sideways', message: `The page is ${document.scrollingElement.scrollWidth}px wide on a ${W}px screen`, where: 'page' });
+    }
+    for (const el of Array.from(document.querySelectorAll('div, span'))) {
+      const h = el as HTMLElement;
+      if (!h.innerText || h.children.length > 0) continue;
+      const r = h.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) continue;
+      const cs = getComputedStyle(h);
+      const clamps = cs.webkitLineClamp !== 'none' && cs.webkitLineClamp !== '';
+      if (!clamps && (h.scrollWidth > h.clientWidth + 1 || h.scrollHeight > h.clientHeight + 2) && cs.overflow !== 'visible') {
+        out.push({ rule: 'text-clipped', message: `"${h.innerText.slice(0, 40)}" does not fit its box`, where: name(h) });
+      }
+      if (r.right > W + 1 || r.left < -1) out.push({ rule: 'off-screen', message: `"${h.innerText.slice(0, 40)}" runs off the screen`, where: name(h) });
+    }
+    for (const el of Array.from(document.querySelectorAll('[role=button],[role=tab],[role=radio],[role=switch],button,a[href]'))) {
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) continue;
+      if (r.width < 44 || r.height < 44) out.push({ rule: 'touch-target', message: `${Math.round(r.width)}×${Math.round(r.height)} is under 44×44`, where: name(el) });
+    }
+    return out;
+  })) as { rule: string; message: string; where: string }[];
+  for (const l of layout) findings.push({ ...l, level: l.rule === 'touch-target' ? 'warn' : 'error' });
+  return findings;
+}
