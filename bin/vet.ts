@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // vet: fast, scoped verification for Expo apps. `vet help` lists the verbs.
-import { appendFileSync, copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 
@@ -57,6 +57,12 @@ const limit = opts.j ? Number(opts.j) : undefined;
 function typecheckJob(cfg: Loaded): Job[] {
   return cfg.typecheck ? [command('typecheck', cfg.appDir, cfg.typecheck)] : [];
 }
+function lintJob(cfg: Loaded, files?: string[]): Job[] {
+  if (!cfg.lint) return [];
+  if (!files) return [command('lint', cfg.appDir, [...cfg.lint.command, ...(cfg.lint.all ?? ['.'])])];
+  const src = files.filter((f) => f.startsWith(`${cfg.appDir}/`) && /\.(tsx?|jsx?|json)$/.test(f) && existsSync(f)).map((f) => relative(cfg.appDir, f));
+  return src.length === 0 ? [] : [command(`lint (${src.length} files)`, cfg.appDir, [...cfg.lint.command, ...src])];
+}
 function testJob(cfg: Loaded, files: string[]): Job[] {
   if (!cfg.tests || files.length === 0) return [];
   return [command(`tests (${files.length} files)`, cfg.appDir, [...cfg.tests.command, ...files.map((f) => (f.startsWith('/') ? f : `./${f}`))])];
@@ -100,7 +106,7 @@ function describe(cfg: Loaded, plan: Plan) {
 async function affected(cfg: Loaded) {
   const plan = planFromGit(cfg, opts.base ?? defaultBase(cfg.repoDir));
   const info = describe(cfg, plan);
-  const results = await execute(cfg, [...(plan.typecheck ? typecheckJob(cfg) : []), ...testJob(cfg, plan.tests)], () => browserJobs(cfg, plan.screens, plan.flows));
+  const results = await execute(cfg, [...(plan.typecheck ? typecheckJob(cfg) : []), ...lintJob(cfg, plan.changed), ...testJob(cfg, plan.tests)], () => browserJobs(cfg, plan.screens, plan.flows));
   return { results, info };
 }
 
@@ -173,7 +179,7 @@ async function main(): Promise<number> {
       return report(cfg, 'test', await execute(cfg, testJob(cfg, files), async () => []), started, !!opts.json);
     }
     case 'gate': {
-      const results = await execute(cfg, [...typecheckJob(cfg), ...testJob(cfg, testFiles(cfg))], () =>
+      const results = await execute(cfg, [...typecheckJob(cfg), ...lintJob(cfg), ...testJob(cfg, testFiles(cfg))], () =>
         browserJobs(cfg, Object.keys(cfg.screens), Object.keys(flowFiles(cfg))));
       return report(cfg, 'gate', results, started, !!opts.json);
     }

@@ -20,6 +20,8 @@ export interface VetConfig {
   /** Files that, when changed, make every check run (package.json, app.json, the config itself). */
   global?: string[];
   typecheck?: string[];
+  /** A linter. `affected` runs it on the changed source files only (appended); `gate` runs it with `all`. */
+  lint?: { command: string[]; all?: string[] };
   tests?: { files: string[]; command: string[] };
   web: { command: string[]; port: number; env?: Record<string, string>; ready?: string };
   viewport?: { width: number; height: number };
