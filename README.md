@@ -97,3 +97,8 @@ A change to a global file (`package.json`, `app.json`, `vet.config.ts`, `tsconfi
 - The largest text size (deferred with the post-1.0 accessibility epic).
 - Lint (Biome or `expo lint`) as a job.
 - Its own repository: it lives here until `mach5apps/vet` exists, then apps install it from git.
+
+## Gotchas
+
+- Metro doesn't always notice a new platform file (`foo.web.tsx` next to `foo.tsx`) while it runs. If a
+  screen still shows the old component, run `vet server stop` and check again.

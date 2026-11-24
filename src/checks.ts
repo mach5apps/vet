@@ -28,7 +28,14 @@ export async function checkScreen(page: Page, errors: string[]): Promise<Finding
       id: v.id,
       impact: v.impact,
       help: v.help,
-      where: v.nodes.slice(0, 3).map((n: any) => n.target.join(' ')).join(', '),
+      // Name each node as a person would find it: its test id, else its text, then axe's reason.
+      where: v.nodes.slice(0, 3).map((n: any) => {
+        const el = document.querySelector(n.target.join(' ')) as HTMLElement | null;
+        const id = el?.closest('[data-testid]')?.getAttribute('data-testid');
+        const text = (el?.innerText ?? '').trim().slice(0, 40);
+        const why = (n.failureSummary ?? '').split('\n').slice(1, 2).join('').trim();
+        return `${id ? `#${id}` : n.target.join(' ')}${text ? ` "${text}"` : ''}${why ? ` (${why})` : ''}`;
+      }).join('; '),
     }));
   })) as { id: string; impact: string; help: string; where: string }[];
   for (const v of axe) {
