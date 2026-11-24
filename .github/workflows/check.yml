@@ -1,0 +1,16 @@
+# vet's own lint, types and tests. Manual runs only (Actions → check → Run workflow): the repo is
+# private, so every run is billed. Run `bun run check` locally instead.
+name: check
+
+on:
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run check
