@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // vet: fast, scoped verification for Expo apps. `vet help` lists the verbs.
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 
@@ -13,6 +13,7 @@ import { flowJob, screenJob } from '../src/screens';
 import { ensureServer, stopServer } from '../src/server';
 import { parseFlow, parseStep, toMaestro } from '../src/steps';
 import { checkScreen } from '../src/checks';
+import { describeConflicts, findConflicts } from '../src/conflicts';
 
 const HELP = `vet: check what a change touches, prove it on the real UI, gate before merge.
 
@@ -70,9 +71,9 @@ function testJob(cfg: Loaded, files: string[]): Job[] {
   return [command(`tests (${files.length} files)`, cfg.appDir, [...cfg.tests.command, ...files.map((f) => (f.startsWith('/') ? f : `./${f}`))])];
 }
 
-async function browserJobs(cfg: Loaded, screens: string[], flows: string[]): Promise<Job[]> {
+async function browserJobs(cfg: Loaded, screens: string[], flows: string[], fresh = false): Promise<Job[]> {
   if (screens.length + flows.length === 0) return [];
-  const { url, warm } = await ensureServer(cfg, say);
+  const { url, warm } = await ensureServer(cfg, say, { fresh });
   if (!warm) say('web server up');
   const all = flowFiles(cfg);
   return [
@@ -105,6 +106,23 @@ function describe(cfg: Loaded, plan: Plan) {
   return { ...plan, changed: plan.changed.map(rel) };
 }
 
+/**
+ * Fails the run before anything else when the tree holds merge conflicts: an unmerged file, or a
+ * line starting with a conflict marker. Returns the exit code, or undefined when the tree is clean.
+ */
+function conflicts(cfg: Loaded, verb: string): number | undefined {
+  const c = findConflicts(cfg.repoDir, cfg.appDir);
+  const text = describeConflicts(c);
+  if (!text) return undefined;
+  return report(cfg, verb, [{ name: 'merge conflicts', ok: false, ms: Date.now() - started, findings: [], failing: 1, output: text }], started, !!opts.json, { conflicts: c });
+}
+
+/** The gate checks from cold: incremental type-check state vet keeps in .vet is thrown away first. */
+function dropBuildInfo(cfg: Loaded) {
+  if (!existsSync(cfg.stateDir)) return;
+  for (const f of readdirSync(cfg.stateDir)) if (f.includes('tsbuildinfo')) rmSync(join(cfg.stateDir, f), { recursive: true, force: true });
+}
+
 async function affected(cfg: Loaded) {
   const plan = planFromGit(cfg, opts.base ?? defaultBase(cfg.repoDir));
   const info = describe(cfg, plan);
@@ -126,6 +144,8 @@ async function main(): Promise<number> {
       return 0;
     }
     case 'affected': {
+      const stop = conflicts(cfg, 'affected');
+      if (stop !== undefined) return stop;
       const { results, info } = await affected(cfg);
       return report(cfg, 'affected', results, started, !!opts.json, { plan: info });
     }
@@ -181,11 +201,16 @@ async function main(): Promise<number> {
       return report(cfg, 'test', await execute(cfg, testJob(cfg, files), async () => []), started, !!opts.json);
     }
     case 'gate': {
+      const stop = conflicts(cfg, 'gate');
+      if (stop !== undefined) return stop;
+      dropBuildInfo(cfg);
       const results = await execute(cfg, [...typecheckJob(cfg), ...lintJob(cfg), ...testJob(cfg, testFiles(cfg))], () =>
-        browserJobs(cfg, Object.keys(cfg.screens), Object.keys(flowFiles(cfg))));
+        browserJobs(cfg, Object.keys(cfg.screens), Object.keys(flowFiles(cfg)), true));
       return report(cfg, 'gate', results, started, !!opts.json);
     }
     case 'proof': {
+      const stop = conflicts(cfg, 'proof');
+      if (stop !== undefined) return stop;
       const { results, info } = await affected(cfg);
       const dir = join(cfg.stateDir, 'proof');
       mkdirSync(dir, { recursive: true });
