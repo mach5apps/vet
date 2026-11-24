@@ -16,7 +16,7 @@ Install it from git, pinned to a tag (bun reads the repo's `bin` and its depende
 and axe-core, come with it):
 
 ```sh
-bun add -d "@mach5apps/vet@github:mach5apps/vet#v0.1.0"
+bun add -d "@mach5apps/vet@github:mach5apps/vet#v0.1.1"
 bunx playwright-core install chromium-headless-shell   # once per machine, if no Chromium is there
 ```
 
