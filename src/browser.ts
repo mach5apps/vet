@@ -81,8 +81,49 @@ export async function run(cfg: Loaded, s: Session, step: Step): Promise<void> {
     case 'gone':
       await locate(page, step.target).waitFor({ state: 'hidden' });
       return;
-    case 'type':
-      await locate(page, step.target).fill(step.text);
+    case 'type': {
+      const l = locate(page, step.target);
+      if ((await l.evaluate((el) => el.tagName)) === 'SELECT') await l.selectOption(step.text);
+      else await l.fill(step.text);
+      return;
+    }
+    case 'label': {
+      const l = locate(page, step.target);
+      await l.waitFor({ state: 'attached' });
+      await page.waitForFunction(([el, w]) => ((el as HTMLElement).getAttribute('aria-label') ?? '').includes(w as string), [await l.elementHandle(), step.text] as const)
+        .catch(async () => {
+          throw new Error(`${JSON.stringify(step.target)} is labelled "${await l.getAttribute('aria-label')}", not "${step.text}"`);
+        });
+      return;
+    }
+    case 'enabled':
+    case 'disabled': {
+      const l = locate(page, step.target);
+      const want = step.kind === 'disabled';
+      await page.waitForFunction(([el, w]) => {
+        const e = el as HTMLElement;
+        return (e.getAttribute('aria-disabled') === 'true' || (e as HTMLButtonElement).disabled === true) === w;
+      }, [await l.elementHandle(), want] as const).catch(() => {
+        throw new Error(`${JSON.stringify(step.target)} is ${want ? 'enabled' : 'disabled'}`);
+      });
+      return;
+    }
+    case 'checked':
+    case 'unchecked': {
+      const l = locate(page, step.target);
+      const want = step.kind === 'checked';
+      await page.waitForFunction(([el, w]) => {
+        const e = el as HTMLInputElement;
+        const on = e.getAttribute('aria-checked') === 'true' || e.getAttribute('aria-selected') === 'true' || e.checked === true;
+        return on === w;
+      }, [await l.elementHandle(), want] as const).catch(() => {
+        throw new Error(`${JSON.stringify(step.target)} is ${want ? 'not ' : ''}checked`);
+      });
+      return;
+    }
+    case 'clockAt':
+      await page.evaluate((at) => (window as any).__vet.clock.set(at), step.at);
+      await page.waitForTimeout(50);
       return;
     case 'clock':
       await page.evaluate((ms) => (window as any).__vet.clock.advance(ms), step.ms);
@@ -113,6 +154,27 @@ export async function run(cfg: Loaded, s: Session, step: Step): Promise<void> {
       await page.evaluate((p) => (window as any).__vet.patch(p), step.patch);
       await page.waitForTimeout(50);
       return;
+    case 'expect': {
+      const read = () => page.evaluate((path) => path.split('.').reduce((o: any, k) => (o == null ? o : o[k]), (window as any).__vet.state()), step.path);
+      const holds = (v: unknown) => {
+        const w = step.value as any;
+        switch (step.op) {
+          case '==': return JSON.stringify(v) === JSON.stringify(w);
+          case '!=': return JSON.stringify(v) !== JSON.stringify(w);
+          case '>': return (v as any) > w;
+          case '>=': return (v as any) >= w;
+          case '<': return (v as any) < w;
+          case '<=': return (v as any) <= w;
+        }
+      };
+      // The app settles within a frame or two of a step; give it up to 3 s.
+      let v: unknown;
+      for (const until = Date.now() + 3000; ; await page.waitForTimeout(50)) {
+        v = await read();
+        if (holds(v)) return;
+        if (Date.now() > until) throw new Error(`expected ${step.path} ${step.op} ${JSON.stringify(step.value)}, but it is ${JSON.stringify(v)}`);
+      }
+    }
     case 'shot': {
       const dir = join(cfg.stateDir, 'shots');
       mkdirSync(dir, { recursive: true });

@@ -31,13 +31,14 @@ describe('steps', () => {
 });
 
 describe('plan (on the Driftlight app)', async () => {
-  const cfg = await loadConfig(resolve(import.meta.dir, '../../../mobile'));
+  const cfg = await loadConfig(resolve(import.meta.dir, '../../..'));
   const at = (f: string) => resolve(cfg.appDir, f);
 
   test('a screen file reaches its screens and the flows that cover them, not the rest', () => {
     const p = planFor(cfg, [at('src/app/settings.tsx')]);
-    expect(p.screens).toEqual(['settings']);
-    expect(p.flows).toEqual([]);
+    expect(p.screens.sort()).toEqual(['settings', 'settings-pro']);
+    expect(p.flows).toContain('settings-reset');
+    expect(p.flows).not.toContain('a-purchase-asks-first-and-cancel-keeps-the-lumens');
     expect(p.tests).toEqual([]);
     expect(p.typecheck).toBe(true);
   });
@@ -49,10 +50,18 @@ describe('plan (on the Driftlight app)', async () => {
     expect(p.flows).toContain('first-session');
   });
 
-  test('the game data reaches the root tools tests', () => {
-    const p = planFor(cfg, [resolve(cfg.appDir, '../game/items.ts')]);
-    expect(p.tests.some((t) => t.endsWith('tools/data.test.ts'))).toBe(true);
+  test('the game data reaches the data tests', () => {
+    const p = planFor(cfg, [resolve(cfg.appDir, 'game/items.ts')]);
+    expect(p.tests.some((t) => t.endsWith('data/data.test.ts'))).toBe(true);
     expect(p.tests.some((t) => t.endsWith('scene.test.ts'))).toBe(true);
+  });
+
+  test('a flow with no screens header runs when a file drawing its test ids changes', () => {
+    const shop = planFor(cfg, [at('src/app/(tabs)/workshop.tsx')]);
+    expect(shop.flows).toContain('a-purchase-asks-first-and-cancel-keeps-the-lumens');
+    expect(shop.reasons['flow a-purchase-asks-first-and-cancel-keeps-the-lumens']).toContain('workshop.tsx');
+    const stats = planFor(cfg, [at('src/app/(tabs)/stats.tsx')]);
+    expect(stats.flows).not.toContain('a-purchase-asks-first-and-cancel-keeps-the-lumens');
   });
 
   test('a global file runs everything', () => {
@@ -62,7 +71,7 @@ describe('plan (on the Driftlight app)', async () => {
   });
 
   test('a file outside the app runs nothing', () => {
-    const p = planFor(cfg, [resolve(cfg.appDir, '../README.md')]);
+    const p = planFor(cfg, [resolve(cfg.appDir, 'README.md')]);
     expect(p.typecheck || p.tests.length + p.screens.length + p.flows.length > 0).toBe(false);
   });
 });

@@ -12,7 +12,7 @@ between runs, jobs in parallel, and only the checks a change can affect.
 
 ## Use it in an app
 
-Add a `vet.config.ts` beside the app's `package.json` (Driftlight's: `mobile/vet.config.ts`):
+Add a `vet.config.ts` beside the app's `package.json` (Driftlight's: `vet.config.ts` at the repo root):
 
 ```ts
 import { defineConfig } from '@mach5apps/vet';
@@ -59,12 +59,17 @@ open /settings          tap start               tap "Light the lamp"
 see status              see status "Feeding"    gone give-up
 type goal 90            clock +25m              hide / show
 wait 500                reload                  state {"prefs":{"welcomed":true}}
-shot beacon-running
+shot beacon-running      clock at 2026-03-02T09:00:00Z
+label scene "beacon at"  enabled buy-kettle      disabled buy-kettle
+checked offer-yearly     unchecked offer-yearly
+expect game.lumens == 6  expect timer.away == false   expect radio.unread > 0
 ```
 
-`clock` and `state` need two hooks in the app's dev build, on `window.__vet`: `clock.advance(ms)`
-and `patch(partial)` (Driftlight's: `mobile/src/state/store.ts`). A flow file starts with
-`# screens: a, b`, naming the screens it covers, so it runs when one of them is affected.
+`clock`, `state` and `expect` need hooks in the app's dev build, on `window.__vet`:
+`clock.advance(ms)`, `clock.set(at)`, `patch(partial)` and `state()` (Driftlight's:
+`src/state/store.ts`). `expect` waits up to 3 s for the state to match, then fails with what it
+found. A flow may start with `# screens: a, b` to run whenever those screens do; without it, vet
+runs the flow when a file that draws one of its test ids is affected.
 
 ## What a screen check finds
 
@@ -81,10 +86,11 @@ Rules named in the config's `allow` are listed but never fail a run.
 It builds the import graph of the app's sources with Bun's transpiler (a few milliseconds),
 follows it backwards from every changed file, and runs:
 
-- the type check, if any source changed;
+- the type check, if any source changed, and the linter on the changed files;
 - each test file that imports a changed file, directly or not;
 - each screen whose route file, or one of the `_layout` files around it, imports one;
-- each flow that covers an affected screen, or that changed itself.
+- each flow that changed, that names an affected screen, or that uses a test id drawn by an
+  affected file (`"start"` literally, or a template such as `` `buy-${item.id}` ``).
 
 A change to a global file (`package.json`, `app.json`, `vet.config.ts`, `tsconfig.json`,
 `metro.config.js`, the lockfile) runs everything. Platform files count together: a change to
@@ -95,7 +101,6 @@ A change to a global file (`package.json`, `app.json`, `vet.config.ts`, `tsconfi
 - iOS and Android: `vet flows --maestro` writes the flows, but running them needs a Mac or a
   device with Maestro. `clock` and `state` need a dev-build deep link there that isn't wired yet.
 - The largest text size (deferred with the post-1.0 accessibility epic).
-- Lint (Biome or `expo lint`) as a job.
 - Its own repository: it lives here until `mach5apps/vet` exists, then apps install it from git.
 
 ## Gotchas

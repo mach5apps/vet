@@ -16,7 +16,7 @@ import { checkScreen } from '../src/checks';
 
 const HELP = `vet: check what a change touches, prove it on the real UI, gate before merge.
 
-  vet affected [--base <ref>]   typecheck + the tests, screens and flows the change reaches
+  vet affected [--base <ref>]   lint, types, and the tests, screens and flows the change reaches
   vet plan [--base <ref>]       say what 'affected' would run, and why, without running it
   vet screen <name>... | --all  open screens, screenshot them, check layout and accessibility
   vet drive "<step>"...         drive the app step by step (see steps below), then check the screen
@@ -24,14 +24,16 @@ const HELP = `vet: check what a change touches, prove it on the real UI, gate be
   vet flows --maestro <dir>     write the flows as Maestro YAML for iOS and Android
   vet test [<file>...]          the unit and property tests (all, or the files given)
   vet proof [--base <ref>]      affected, then a proof note with screenshots for the PR
-  vet gate                      everything: typecheck, every test, screen and flow
+  vet gate                      everything: lint, types, every test, screen and flow
   vet server [start|stop]       the warm web dev server vet reuses between runs
   vet note "<what happened>"    log tooling friction to .vet/notes.md
 
 Options: --json (machine output), --app <dir>, --base <ref> (default origin/main), -j <n>.
 
 Steps: open <route> · tap <id|"text"> · see <id|"text"> ["text"] · gone <id> · type <id> <text>
-       clock +25m · hide · show · wait <ms> · reload · state {json} · shot <name>
+       label <id> "text" · enabled|disabled <id> · checked|unchecked <id>
+       clock +25m · clock at <ISO time> · hide · show · wait <ms> · reload · state {json} · shot <name>
+       expect <path> ==|!=|>|>=|<|<= <json>   (the app's state, e.g. expect game.lumens == 6)
 `;
 
 const { values: opts, positionals } = parseArgs({

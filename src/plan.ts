@@ -6,7 +6,7 @@ import { join, relative, resolve } from 'node:path';
 import type { Loaded } from './config';
 import { changedFiles } from './git';
 import { affectedBy, buildGraph, routeFiles } from './graph';
-import { parseFlow } from './steps';
+import { parseFlow, type Step } from './steps';
 
 export interface Plan {
   changed: string[];
@@ -60,16 +60,49 @@ export function planFor(cfg: Loaded, changed: string[]): Plan {
     if (r) reasons[`screen ${name}`] = r;
     return r !== undefined;
   }).map(([n]) => n);
-  // A flow covers the screens it names; it runs when one of them does, or when the flow changed.
+  // A flow runs when it changed, when a screen it names (`# screens:`) runs, or when a file that
+  // draws one of the test ids it uses is reached by the change: no header needed to stay scoped.
+  const drawers = idIndex(graph.files);
   const flowHits = Object.entries(flows).filter(([name, text]) => {
     const own = resolve(cfg.appDir, cfg.flows!, `${name}.flow`);
     if (changed.includes(own)) return (reasons[`flow ${name}`] = 'the flow changed');
-    const s = parseFlow(text).screens.find((x) => screenHits.includes(x));
-    if (s) reasons[`flow ${name}`] = `covers screen ${s}`;
-    return s !== undefined;
+    const parsed = parseFlow(text);
+    const s = parsed.screens.find((x) => screenHits.includes(x));
+    if (s) return (reasons[`flow ${name}`] = `covers screen ${s}`);
+    for (const id of idsOf(parsed.steps)) {
+      const f = drawers(id).find((x) => reach.has(x));
+      if (f) return (reasons[`flow ${name}`] = `uses ${id}, drawn in ${rel(f)}`);
+    }
+    return false;
   }).map(([n]) => n);
   const typecheck = changed.some((f) => /\.(tsx?|jsx?)$/.test(f) && (graph.imports.has(f) || reach.has(f)));
   return { changed, everything: false, typecheck, tests: testHits, screens: screenHits, flows: flowHits, reasons };
 }
 
 export const planFromGit = (cfg: Loaded, base: string) => planFor(cfg, changedFiles(cfg.repoDir, base).filter((f) => !f.includes('/.vet/')));
+
+/** The test ids a flow touches. */
+function idsOf(steps: Step[]): string[] {
+  const ids = new Set<string>();
+  for (const st of steps) if ('target' in st && 'id' in st.target) ids.add(st.target.id);
+  return [...ids];
+}
+
+/**
+ * Which source files draw a test id: the id quoted literally ("start"), or a template that makes
+ * it (`buy-${item.id}` draws buy-keepers-bunk).
+ */
+function idIndex(files: string[]) {
+  const text = new Map(files.map((f) => [f, readFileSync(f, 'utf8')] as const));
+  const memo = new Map<string, string[]>();
+  return (id: string) => {
+    let hit = memo.get(id);
+    if (hit) return hit;
+    const needles = [`"${id}"`, `'${id}'`, `\`${id}\``];
+    const parts = id.split('-');
+    for (let i = parts.length - 1; i > 0; i--) needles.push(`\`${parts.slice(0, i).join('-')}-\${`);
+    hit = files.filter((f) => needles.some((n) => text.get(f)!.includes(n)));
+    memo.set(id, hit);
+    return hit;
+  };
+}
