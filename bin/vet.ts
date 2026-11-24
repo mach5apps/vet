@@ -102,7 +102,7 @@ function describe(cfg: Loaded, plan: Plan) {
   say(`${plan.changed.length} changed file(s) since ${opts.base ?? defaultBase(cfg.repoDir)}${plan.everything ? ': a global file changed, so everything runs' : ''}`);
   for (const [k, v] of Object.entries(plan.reasons)) say(`  · ${k}: ${v}`);
   if (!plan.typecheck && plan.tests.length + plan.screens.length + plan.flows.length === 0) say('  nothing in the app is affected');
-  return { changed: plan.changed.map(rel), ...plan, changedAbs: undefined };
+  return { ...plan, changed: plan.changed.map(rel) };
 }
 
 async function affected(cfg: Loaded) {

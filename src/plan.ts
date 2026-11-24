@@ -63,17 +63,21 @@ export function planFor(cfg: Loaded, changed: string[]): Plan {
   // A flow runs when it changed, when a screen it names (`# screens:`) runs, or when a file that
   // draws one of the test ids it uses is reached by the change: no header needed to stay scoped.
   const drawers = idIndex(graph.files);
-  const flowHits = Object.entries(flows).filter(([name, text]) => {
-    const own = resolve(cfg.appDir, cfg.flows!, `${name}.flow`);
-    if (changed.includes(own)) return (reasons[`flow ${name}`] = 'the flow changed');
+  const flowWhy = (name: string, text: string): string | undefined => {
+    if (changed.includes(resolve(cfg.appDir, cfg.flows!, `${name}.flow`))) return 'the flow changed';
     const parsed = parseFlow(text);
     const s = parsed.screens.find((x) => screenHits.includes(x));
-    if (s) return (reasons[`flow ${name}`] = `covers screen ${s}`);
+    if (s) return `covers screen ${s}`;
     for (const id of idsOf(parsed.steps)) {
       const f = drawers(id).find((x) => reach.has(x));
-      if (f) return (reasons[`flow ${name}`] = `uses ${id}, drawn in ${rel(f)}`);
+      if (f) return `uses ${id}, drawn in ${rel(f)}`;
     }
-    return false;
+    return undefined;
+  };
+  const flowHits = Object.entries(flows).filter(([name, text]) => {
+    const r = flowWhy(name, text);
+    if (r) reasons[`flow ${name}`] = r;
+    return r !== undefined;
   }).map(([n]) => n);
   const typecheck = changed.some((f) => /\.(tsx?|jsx?)$/.test(f) && (graph.imports.has(f) || reach.has(f)));
   return { changed, everything: false, typecheck, tests: testHits, screens: screenHits, flows: flowHits, reasons };

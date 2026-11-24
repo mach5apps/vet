@@ -30,38 +30,48 @@ describe('steps', () => {
   });
 });
 
-describe('plan (on the Driftlight app)', async () => {
-  const cfg = await loadConfig(resolve(import.meta.dir, '../../..'));
+describe('plan (on a fixture app)', async () => {
+  const cfg = await loadConfig(resolve(import.meta.dir, 'fixture'));
   const at = (f: string) => resolve(cfg.appDir, f);
 
   test('a screen file reaches its screens and the flows that cover them, not the rest', () => {
     const p = planFor(cfg, [at('src/app/settings.tsx')]);
     expect(p.screens.sort()).toEqual(['settings', 'settings-pro']);
     expect(p.flows).toContain('settings-reset');
-    expect(p.flows).not.toContain('a-purchase-asks-first-and-cancel-keeps-the-lumens');
+    expect(p.flows).not.toContain('buy-asks-first');
     expect(p.tests).toEqual([]);
     expect(p.typecheck).toBe(true);
   });
 
   test('a shared rule reaches its tests and every screen that shows it', () => {
     const p = planFor(cfg, [at('src/state/session.ts')]);
-    expect(p.tests.map((t) => t.split('/').pop()).sort()).toEqual(['session.props.test.ts', 'session.test.ts']);
-    expect(p.screens).toContain('beacon');
+    expect(p.tests.map((t) => t.split('/').pop())).toEqual(['session.check.ts']);
+    expect(p.screens).toEqual(['beacon']);
     expect(p.flows).toContain('first-session');
+    expect(p.reasons['flow first-session']).toContain('start');
   });
 
-  test('the game data reaches the data tests', () => {
-    const p = planFor(cfg, [resolve(cfg.appDir, 'game/items.ts')]);
-    expect(p.tests.some((t) => t.endsWith('data/data.test.ts'))).toBe(true);
-    expect(p.tests.some((t) => t.endsWith('scene.test.ts'))).toBe(true);
+  test('an aliased import reaches its tests', () => {
+    const p = planFor(cfg, [at('src/state/items.ts')]);
+    expect(p.tests.map((t) => t.split('/').pop())).toEqual(['items.check.ts']);
+  });
+
+  test('a layout reaches every screen it wraps', () => {
+    const p = planFor(cfg, [at('src/app/(tabs)/_layout.tsx')]);
+    expect(p.screens.sort()).toEqual(['beacon', 'stats', 'workshop']);
   });
 
   test('a flow with no screens header runs when a file drawing its test ids changes', () => {
     const shop = planFor(cfg, [at('src/app/(tabs)/workshop.tsx')]);
-    expect(shop.flows).toContain('a-purchase-asks-first-and-cancel-keeps-the-lumens');
-    expect(shop.reasons['flow a-purchase-asks-first-and-cancel-keeps-the-lumens']).toContain('workshop.tsx');
+    expect(shop.flows).toContain('buy-asks-first');
+    expect(shop.reasons['flow buy-asks-first']).toContain('workshop.tsx');
     const stats = planFor(cfg, [at('src/app/(tabs)/stats.tsx')]);
-    expect(stats.flows).not.toContain('a-purchase-asks-first-and-cancel-keeps-the-lumens');
+    expect(stats.flows).not.toContain('buy-asks-first');
+  });
+
+  test('a changed flow runs itself', () => {
+    const p = planFor(cfg, [at('flows/buy-asks-first.flow')]);
+    expect(p.flows).toEqual(['buy-asks-first']);
   });
 
   test('a global file runs everything', () => {
@@ -71,7 +81,15 @@ describe('plan (on the Driftlight app)', async () => {
   });
 
   test('a file outside the app runs nothing', () => {
-    const p = planFor(cfg, [resolve(cfg.appDir, 'README.md')]);
+    const p = planFor(cfg, [at('README.md')]);
     expect(p.typecheck || p.tests.length + p.screens.length + p.flows.length > 0).toBe(false);
+  });
+});
+
+describe('the bin', () => {
+  test('runs from its own directory and prints help', () => {
+    const r = Bun.spawnSync(['bun', resolve(import.meta.dir, '../bin/vet.ts'), 'help'], { cwd: '/' });
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout.toString()).toContain('vet affected');
   });
 });

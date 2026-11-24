@@ -12,6 +12,14 @@ between runs, jobs in parallel, and only the checks a change can affect.
 
 ## Use it in an app
 
+Install it from git, pinned to a tag (bun reads the repo's `bin` and its dependencies, Playwright
+and axe-core, come with it):
+
+```sh
+bun add -d "@mach5apps/vet@github:mach5apps/vet#v0.1.0"
+bunx playwright-core install chromium-headless-shell   # once per machine, if no Chromium is there
+```
+
 Add a `vet.config.ts` beside the app's `package.json` (Driftlight's: `vet.config.ts` at the repo root):
 
 ```ts
@@ -30,8 +38,8 @@ export default defineConfig({
 });
 ```
 
-Then, from the app's directory, `bun <path>/packages/vet/bin/vet.ts <verb>` (Driftlight:
-`bun run vet <verb>`).
+Then, from the app's directory, `bunx vet <verb>`, or add `"vet": "vet"` to the app's scripts and
+use `bun run vet <verb>`.
 
 | Verb | What it does |
 | --- | --- |
@@ -101,9 +109,23 @@ A change to a global file (`package.json`, `app.json`, `vet.config.ts`, `tsconfi
 - iOS and Android: `vet flows --maestro` writes the flows, but running them needs a Mac or a
   device with Maestro. `clock` and `state` need a dev-build deep link there that isn't wired yet.
 - The largest text size (deferred with the post-1.0 accessibility epic).
-- Its own repository: it lives here until `mach5apps/vet` exists, then apps install it from git.
 
 ## Gotchas
 
 - Metro doesn't always notice a new platform file (`foo.web.tsx` next to `foo.tsx`) while it runs. If a
   screen still shows the old component, run `vet server stop` and check again.
+
+## Working on vet
+
+```sh
+bun install
+bun run check   # biome lint, tsc, bun test (about a second)
+```
+
+`test/fixture/` is a tiny app the plan tests run against; give it a file when a test needs one.
+Check a change against a real app before tagging: in the app, point the dependency at your
+branch (`github:mach5apps/vet#<branch>`), `bun install`, and run its `vet gate`.
+
+To release: bump `version` in `package.json`, merge, tag the merge commit `v<version>`, push the
+tag, then bump the tag in each app's `package.json`. CI is manual-only (Actions → check → Run
+workflow), because the repo is private and runs are billed.

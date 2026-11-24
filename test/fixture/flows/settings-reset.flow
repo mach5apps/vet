@@ -1,0 +1,4 @@
+# Resetting clears progress
+# screens: settings
+open /settings
+tap settings-reset
