@@ -10,8 +10,10 @@ import { defaultBase } from '../src/git';
 import { flowFiles, planFromGit, testFiles, type Plan } from '../src/plan';
 import { command, line, report, runAll, type Job, type Result } from '../src/run';
 import { flowJob, screenJob } from '../src/screens';
-import { ensureServer, stopServer } from '../src/server';
-import { parseFlow, parseStep, toMaestro } from '../src/steps';
+import { ensureServer, stop, stopServer } from '../src/server';
+import { parseFlow, parseStep } from '../src/steps';
+import { maestroFiles } from '../src/maestro';
+import { deviceRun, DeviceSetupError, nativeApp } from '../src/device';
 import { checkScreen } from '../src/checks';
 import { describeConflicts, findConflicts } from '../src/conflicts';
 
@@ -23,6 +25,8 @@ const HELP = `vet: check what a change touches, prove it on the real UI, gate be
   vet drive "<step>"...         drive the app step by step (see steps below), then check the screen
   vet flows [<name>...]         run user flows (flows/*.flow) on the web
   vet flows --maestro <dir>     write the flows as Maestro YAML for iOS and Android
+  vet device ios|android [<flow>...] [--record] [--release] [--device <id>]
+                                run the flows on a simulator or emulator with Maestro
   vet test [<file>...]          the unit and property tests (all, or the files given)
   vet proof [--base <ref>]      affected, then a proof note with screenshots for the PR
   vet gate                      everything: lint, types, every test, screen and flow
@@ -30,6 +34,8 @@ const HELP = `vet: check what a change touches, prove it on the real UI, gate be
   vet note "<what happened>"    log tooling friction to .vet/notes.md
 
 Options: --json (machine output), --app <dir>, --base <ref> (default origin/main), -j <n>.
+device:  --record (write screenshot baselines), --release (a release build: no dev server),
+         --device <id> (an adb serial or simulator UDID, when more than one is up).
 
 Steps: open <route> · tap <id|"text"> · see <id|"text"> ["text"] · gone <id> · type <id> <text>
        label <id> "text" · enabled|disabled <id> · checked|unchecked <id>
@@ -46,6 +52,9 @@ const { values: opts, positionals } = parseArgs({
     base: { type: 'string' },
     all: { type: 'boolean' },
     maestro: { type: 'string' },
+    record: { type: 'boolean' },
+    release: { type: 'boolean' },
+    device: { type: 'string' },
     j: { type: 'string', short: 'j' },
     help: { type: 'boolean', short: 'h' },
   },
@@ -161,15 +170,32 @@ async function main(): Promise<number> {
       const all = flowFiles(cfg);
       const names = args.length ? args : Object.keys(all);
       if (opts.maestro) {
-        mkdirSync(opts.maestro, { recursive: true });
-        const appJson = await Bun.file(join(cfg.appDir, 'app.json')).json().catch(() => ({}));
-        const appId = appJson?.expo?.ios?.bundleIdentifier ?? appJson?.expo?.android?.package ?? 'app';
-        const scheme = appJson?.expo?.scheme ?? 'app';
-        for (const n of names) writeFileSync(join(opts.maestro, `${n}.yaml`), toMaestro(appId, scheme, parseFlow(all[n]).lines));
-        say(`wrote ${names.length} Maestro flow(s) to ${opts.maestro}; run them with: maestro test ${opts.maestro}`);
+        // Without a device in mind: release-build launches, unless a native.server says otherwise at run time.
+        const app = await nativeApp(cfg, 'ios', true);
+        const files = maestroFiles(Object.fromEntries(names.map((n) => [n, parseFlow(all[n]).lines])), { ...app, ready: cfg.native?.ready });
+        for (const [f, text] of Object.entries(files)) {
+          mkdirSync(join(opts.maestro, f, '..'), { recursive: true });
+          writeFileSync(join(opts.maestro, f), text);
+        }
+        say(`wrote ${names.length} Maestro flow(s) to ${opts.maestro}; to run them on a device, use: vet device ios|android`);
         return 0;
       }
       return report(cfg, 'flows', await execute(cfg, [], () => browserJobs(cfg, [], names)), started, !!opts.json);
+    }
+    case 'device': {
+      const platform = args[0];
+      if (platform !== 'ios' && platform !== 'android') throw new Error('vet device takes a platform: vet device ios|android [<flow>...]');
+      try {
+        const results = await deviceRun(cfg, { platform, flows: args.slice(1), record: opts.record, release: opts.release, device: opts.device, log: say, stream: !opts.json });
+        for (const r of results) say(line(r));
+        return report(cfg, 'device', results, started, !!opts.json);
+      } catch (e) {
+        if (e instanceof DeviceSetupError) {
+          console.error(`vet device: ${e.message}`);
+          return 2;
+        }
+        throw e;
+      }
     }
     case 'drive': {
       const { url } = await ensureServer(cfg, say);
@@ -238,7 +264,9 @@ async function main(): Promise<number> {
     }
     case 'server': {
       if (args[0] === 'stop') {
-        say(stopServer(cfg) ? 'stopped' : 'no server vet started is running');
+        const web = stopServer(cfg);
+        const device = stop(cfg, 'device-server');
+        say(web || device ? `stopped ${[web && 'the web server', device && 'the device dev server'].filter(Boolean).join(' and ')}` : 'no server vet started is running');
         return 0;
       }
       const { url, warm } = await ensureServer(cfg, say);

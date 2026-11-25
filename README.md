@@ -53,6 +53,7 @@ use `bun run vet <verb>`.
 | `vet drive "<step>"...` | Drive the app step by step, then check where it ends up |
 | `vet flows [<name>...]` | Run user flows on the web |
 | `vet flows --maestro <dir>` | Write the flows as Maestro YAML, for iOS and Android |
+| `vet device ios\|android [<flow>...]` | Run the flows on a simulator or emulator with Maestro (see Device runs) |
 | `vet test [<file>...]` | Unit and property tests |
 | `vet proof` | `affected`, then `.vet/proof/proof.md` and screenshots for the PR |
 | `vet gate` | Everything, from cold (fresh web server, no `.vet/*tsbuildinfo`); run before a PR is ready |
@@ -89,7 +90,7 @@ expect game.lumens == 6  expect timer.away == false   expect radio.unread > 0
 
 `clock`, `state` and `expect` need hooks in the app's dev build, on `window.__vet`:
 `clock.advance(ms)`, `clock.set(at)`, `patch(partial)` and `state()` (Driftlight's:
-`src/state/store.ts`). `expect` waits up to 3 s for the state to match, then fails with what it
+`src/state/store.ts`); on a device they are deep links instead (see Device runs). `expect` waits up to 3 s for the state to match, then fails with what it
 found. After each action (`tap`, `type`, `state`, `clock`, `hide`, `show`) and before a `reload`,
 vet waits for the app's URL to hold still for a few frames, so a tap that navigates has landed
 before the next step: a `reload` reloads the screen the tap went to. A flow may start with `# screens: a, b` to run whenever those screens do; without it, vet
@@ -120,10 +121,94 @@ A change to a global file (`package.json`, `app.json`, `vet.config.ts`, `tsconfi
 `metro.config.js`, the lockfile) runs everything. Platform files count together: a change to
 `storage.web.ts` reaches whatever imports `./storage`.
 
+## Device runs
+
+`vet device android` (or `ios`) runs the same `.flow` files on a booted emulator or simulator with
+[Maestro](https://docs.maestro.dev), plus any hand-written Maestro flows the app keeps. It's the
+slow check, minutes rather than seconds, for what the web can't show: native tabs and sheets,
+SwiftUI and Compose controls, the keyboard, a real backend. `affected` and `gate` never run it.
+
+```sh
+vet device android                      # every flow, on the one emulator that is up
+vet device ios check-in relaunch        # two flows, on the booted simulator (macOS)
+vet device android --record             # write screenshot baselines instead of comparing
+vet device android --release            # an installed release build: no dev server
+vet device android --device emulator-5556
+```
+
+It runs from macOS or Linux (WSL included), not Windows. Android needs `adb` (on PATH, or under
+`ANDROID_HOME`); iOS needs macOS with Xcode. Both need Maestro
+(`curl -fsSL https://get.maestro.mobile.dev | bash`) and a JDK 17+; vet looks past a `JAVA_HOME`
+that points at an older one (macOS `java_home`, `/usr/lib/jvm`, Android Studio's JBR).
+
+A run:
+
+1. finds the device: the one that is up, or `--device <adb serial | simulator UDID>`;
+2. runs `native.before` from the app (reset a test account, seed a local backend); failing stops the run;
+3. steadies the device for screenshots: Android's demo-mode status bar (12:00, full battery, no
+   notifications), animations off, the soft keyboard always shown; the simulator's status bar at 9:41;
+4. on Android, `adb reverse`s Metro's port and `native.reverse` (a local backend's), so the
+   emulator reaches this machine as `localhost`;
+5. starts Metro for the dev build (`native.server`, by default
+   `bunx expo start --dev-client --port 8082`, beside the web server), reused like the web server
+   (`vet server stop` stops both), and bundles once before the app asks;
+6. writes the flows as Maestro YAML into `.vet/device/<platform>/flows/` and runs them, with the
+   hand-written ones, in one `maestro test`; each flow's result comes from Maestro's JUnit report.
+   Maestro's screenshots and logs are in `.vet/device/<platform>/out/` and `maestro.log`.
+
+Each flow starts from a clean install: `clearState` (and the keychain on iOS), then the dev
+client's link to Metro (`exp+<slug>://expo-development-client/?url=…&disableOnboarding=1`), which
+also skips the dev menu's intro sheet. Launching first and linking second races the dev launcher,
+which then drops the link, so the link is the launch. It waits for `native.ready` and retries a
+launch that hangs. `reload` stops the app and starts it the same way without clearing it.
+
+```ts
+native: {
+  ready: 'streak-card',                       // a test id on screen once the app has started
+  app: ({ release }) => (release ? {} : { appId: 'com.example.app.dev', scheme: 'app-dev' }),
+  server: { command: ['bunx', 'expo', 'start', '--dev-client', '--port', '{port}'], port: 8082 },
+  before: ['bun', 'scripts/e2e/reset.ts'],
+  reverse: [54321],                           // a local Supabase API, say
+  env: { E2E_EMAIL: 'e2e@example.test' },     // `-e` for every flow, and before's environment
+  maestro: '.maestro',                         // hand-written flows (not subflows/, not config.yaml)
+  baselines: 'flows/baselines',               // default
+  threshold: 97,                              // default, in percent
+},
+```
+
+`app` defaults to app.json's bundle id (iOS) or package (Android), its scheme and slug.
+
+**Steps on a device.** Most steps map straight to Maestro (`tap` → `tapOn`, `see` → `assertVisible`,
+`hide` → the home button, `show` → back to the app). `see x "text"` and `label x "text"` match an
+element with that id whose text or accessibility label contains the text. `wait` only waits for
+animations to end. `shot <name>` compares the screen against `<baselines>/<platform>/<name>.png`
+(below `threshold` fails); with `--record` it writes that file, and with no baseline yet it only
+captures. Baselines depend on the device, so record and compare on the same emulator or simulator.
+
+**`clock`, `state` and `expect` need the app's help.** On the web they call `window.__vet`; on a
+phone vet can't, so they reach the app's dev build as deep links on its own scheme. The app
+handles links under `vet/` (with Expo Router, in `src/app/+native-intent.tsx`, returning `null` so
+it stays on its screen) and never in a release build:
+
+| Link | The app |
+| --- | --- |
+| `<scheme>://vet/clock?advance=<ms>` | moves its clock |
+| `<scheme>://vet/clock?at=<epoch ms>` | sets its clock |
+| `<scheme>://vet/state?patch=<URI-encoded JSON>` | patches its state, as `__vet.patch` |
+| `<scheme>://vet/expect?n=<k>&path=<p>&op=<op>&value=<JSON>` | draws an element with test id `vet-ok-<k>` once `state()` at `path` compares so to `value`, checking for up to 3 s; if it never does, `vet-fail-<k>` showing what it found |
+| `<scheme>://vet/clear` | removes that element (vet sends it before a screenshot) |
+
+Give the dev build a scheme of its own when it installs beside the store build, or Android may
+ask which app should open the link.
+
+**Hand-written flows** get these parameters, so they can start the same build the same way:
+`APP_ID`, `APP_SCHEME`, `DEV_SERVER` and `DEV_CLIENT_LINK` (empty for `--release`), `VET_READY`,
+`VET_PLATFORM`, `RECORD_BASELINES`, plus `native.env`. A screenshot they take at
+`vet-baselines/<platform>/<name>` is copied into the baselines on `--record`.
+
 ## Not yet
 
-- iOS and Android: `vet flows --maestro` writes the flows, but running them needs a Mac or a
-  device with Maestro. `clock` and `state` need a dev-build deep link there that isn't wired yet.
+- iOS on a device without a Mac: an EAS Workflow `type: maestro` job could run the same YAML.
 - The largest text size (deferred with the post-1.0 accessibility epic).
 
 ## Gotchas
