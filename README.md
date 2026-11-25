@@ -66,6 +66,12 @@ that isn't ignored. Either fails the run at once, naming the files, before anyth
 `--json` prints a machine-readable report on every verb; every run also writes
 `.vet/last-<verb>.json`. Exit codes: 0 pass, 1 a check failed, 2 vet itself could not run.
 
+Screens and flows run in parallel: one browser job per core, but no more than one per 2 GB of
+memory, since each loads the whole app (`-j <n>` overrides). A screen or flow that fails runs once
+more, alone, after the rest. If it passes then, it passes as **flaky**: a `~` line, a count after
+PASS, `flaky` in `--json`, "pass (flaky)" in the proof. Fix flaky ones: load or a race in the flow
+or the app made it fail. One that fails twice fails.
+
 ## Steps
 
 The same language drives `vet drive`, a screen's setup and a `.flow` file:
@@ -84,7 +90,9 @@ expect game.lumens == 6  expect timer.away == false   expect radio.unread > 0
 `clock`, `state` and `expect` need hooks in the app's dev build, on `window.__vet`:
 `clock.advance(ms)`, `clock.set(at)`, `patch(partial)` and `state()` (Driftlight's:
 `src/state/store.ts`). `expect` waits up to 3 s for the state to match, then fails with what it
-found. A flow may start with `# screens: a, b` to run whenever those screens do; without it, vet
+found. After each action (`tap`, `type`, `state`, `clock`, `hide`, `show`) and before a `reload`,
+vet waits for the app's URL to hold still for a few frames, so a tap that navigates has landed
+before the next step: a `reload` reloads the screen the tap went to. A flow may start with `# screens: a, b` to run whenever those screens do; without it, vet
 runs the flow when a file that draws one of its test ids is affected.
 
 ## What a screen check finds

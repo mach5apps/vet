@@ -53,6 +53,32 @@ async function ready(page: Page) {
   await page.waitForFunction(() => (window as unknown as { __vet?: unknown }).__vet !== undefined, null, { timeout: 60_000 });
 }
 
+/** Frames the URL must hold still for before a step counts as done. */
+const STILL_FRAMES = 4;
+
+/**
+ * Lets the app finish what a step started. A tap that navigates changes the URL a frame or two after
+ * the click returns (Expo Router's push and replace are client-side), so the next step could act on
+ * the old screen: a reload would reload it. Waits until the URL has held still for a few frames,
+ * counted in frames rather than milliseconds so a busy machine waits longer. At most 2 s.
+ */
+async function settle(page: Page) {
+  await page.evaluate((still) => new Promise<void>((done) => {
+    let href = location.href;
+    let frames = 0;
+    const until = performance.now() + 2000;
+    const tick = () => {
+      if (location.href === href) frames++;
+      else { href = location.href; frames = 0; }
+      if (frames >= still || performance.now() > until) done();
+      else requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }), STILL_FRAMES).catch(() => {
+    // The step navigated the whole page away (the evaluate's context is gone): nothing to wait for here.
+  });
+}
+
 export async function run(cfg: Loaded, s: Session, step: Step): Promise<void> {
   const { page } = s;
   const base = (s as Session & { base: string }).base;
@@ -63,6 +89,7 @@ export async function run(cfg: Loaded, s: Session, step: Step): Promise<void> {
       return;
     case 'tap':
       await locate(page, step.target).click();
+      await settle(page);
       return;
     case 'see': {
       const l = locate(page, step.target);
@@ -85,6 +112,7 @@ export async function run(cfg: Loaded, s: Session, step: Step): Promise<void> {
       const l = locate(page, step.target);
       if ((await l.evaluate((el) => el.tagName)) === 'SELECT') await l.selectOption(step.text);
       else await l.fill(step.text);
+      await settle(page);
       return;
     }
     case 'label': {
@@ -123,11 +151,11 @@ export async function run(cfg: Loaded, s: Session, step: Step): Promise<void> {
     }
     case 'clockAt':
       await page.evaluate((at) => (window as any).__vet.clock.set(at), step.at);
-      await page.waitForTimeout(50);
+      await settle(page);
       return;
     case 'clock':
       await page.evaluate((ms) => (window as any).__vet.clock.advance(ms), step.ms);
-      await page.waitForTimeout(50);
+      await settle(page);
       return;
     case 'hide':
     case 'show':
@@ -136,14 +164,16 @@ export async function run(cfg: Loaded, s: Session, step: Step): Promise<void> {
         Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
         document.dispatchEvent(new Event('visibilitychange'));
       }, step.kind === 'hide');
-      await page.waitForTimeout(50);
+      await settle(page);
       return;
     case 'wait':
       await page.waitForTimeout(step.ms);
       return;
     case 'reload':
-      // A navigation the app started a moment ago can abort the reload; let it settle, then retry once.
+      // A navigation the app started a moment ago can abort the reload, or be the page reloaded:
+      // let it settle, then retry once.
       await page.waitForLoadState('load');
+      await settle(page);
       await page.reload({ waitUntil: 'load' }).catch(async () => {
         await page.waitForTimeout(250);
         await page.reload({ waitUntil: 'load' });
@@ -152,7 +182,7 @@ export async function run(cfg: Loaded, s: Session, step: Step): Promise<void> {
       return;
     case 'state':
       await page.evaluate((p) => (window as any).__vet.patch(p), step.patch);
-      await page.waitForTimeout(50);
+      await settle(page);
       return;
     case 'expect': {
       const read = () => page.evaluate((path) => path.split('.').reduce((o: any, k) => (o == null ? o : o[k]), (window as any).__vet.state()), step.path);

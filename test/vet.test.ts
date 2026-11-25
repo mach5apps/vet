@@ -185,3 +185,41 @@ describe('merge conflicts', () => {
     expect(findConflicts(dir, join(dir, 'src'))).toEqual({ unmerged: [], markers: [] });
   });
 });
+
+describe('running jobs', async () => {
+  const { jobs, runAll } = await import('../src/run');
+  const cfg = { allow: [] } as unknown as Parameters<typeof runAll>[0];
+  const job = (name: string, outcomes: boolean[]) => {
+    let n = 0;
+    return { name, runs: () => n, async run() { const ok = outcomes[n++] ?? false; if (!ok) throw new Error(`${name} failed (run ${n})`); return { ok, findings: [] }; } };
+  };
+
+  test('a job that fails then passes alone passes as flaky, keeping the first failure', async () => {
+    const j = job('flow a', [false, true]);
+    const [r] = await runAll(cfg, [j], { retry: true });
+    expect(r.ok).toBe(true);
+    expect(r.flaky).toBe('flow a failed (run 1)');
+    expect(j.runs()).toBe(2);
+  });
+
+  test('a job that fails twice fails, with the first failure', async () => {
+    const [r] = await runAll(cfg, [job('flow b', [false, false])], { retry: true });
+    expect(r.ok).toBe(false);
+    expect(r.output).toBe('flow b failed (run 1)');
+    expect(r.flaky).toBeUndefined();
+  });
+
+  test('without retry a failure stands, and a pass runs once', async () => {
+    const pass = job('flow c', [true]);
+    const [f, p] = await runAll(cfg, [job('flow d', [false, true]), pass]);
+    expect(f.ok).toBe(false);
+    expect(p.ok).toBe(true);
+    expect(pass.runs()).toBe(1);
+  });
+
+  test('at least one job at a time, whatever the machine', () => {
+    expect(jobs(0)).toBe(1);
+    expect(jobs(3)).toBe(3);
+    expect(jobs()).toBeGreaterThanOrEqual(1);
+  });
+});
