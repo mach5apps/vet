@@ -8,11 +8,12 @@
 //   <scheme>://vet/clock?advance=<ms>      move the clock
 //   <scheme>://vet/clock?at=<epoch ms>     set the clock
 //   <scheme>://vet/state?patch=<json>      patch the state (URI-encoded JSON)
-//   <scheme>://vet/expect?n=<k>&path=<p>&op=<op>&value=<json>
-//                                          draw an element with test id `vet-ok-<k>` once the state at
-//                                          <path> compares so (waiting up to 3 s), or `vet-fail-<k>`
-//                                          showing what it found
-//   <scheme>://vet/clear                   remove that element (before a screenshot)
+//   <scheme>://vet/expect?id=<id>&path=<p>&op=<op>&value=<json>&to=<url>
+//                                          check the state at <path> compares so (for up to 3 s), then
+//                                          POST {"ok":bool,"message":"..."} to <url>/expect/<id>
+//
+// `vet device` serves <url> for the run; the flow waits for the app's answer in a script
+// (_vet/expect.js) and fails with the app's message. Nothing is drawn on screen.
 import { existsSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
@@ -35,6 +36,8 @@ export interface MaestroTarget {
   baselines?: { dir: string; record: boolean; threshold: number };
   /** Where the flow files are written: baseline paths are relative to it. */
   flowDir?: string;
+  /** vet's answer server, as the device reaches it: without it `expect` can't run and says so. */
+  vetUrl?: string;
   platform?: Platform;
 }
 
@@ -103,7 +106,6 @@ export function supportFlows(t: MaestroTarget): Record<string, string> {
 /** A .flow file's steps as a Maestro flow. Steps Maestro can't do say so in a comment. */
 export function maestroFlow(name: string, lines: string[], t: MaestroTarget): string {
   const out = [`appId: ${t.appId}`, `name: ${q(name)}`, '---', '- runFlow: _vet/launch.yaml'];
-  let probe = false;
   let expects = 0;
   const link = (command: string, params?: Record<string, string | number>) => out.push(`- openLink: ${q(vetLink(t.scheme, command, params))}`);
   for (const [i, line] of lines.entries()) {
@@ -137,24 +139,30 @@ export function maestroFlow(name: string, lines: string[], t: MaestroTarget): st
       case 'clockAt': link('clock', { at: s.at }); break;
       case 'state': link('state', { patch: JSON.stringify(s.patch) }); break;
       case 'expect': {
-        const n = ++expects;
-        link('expect', { n, path: s.path, op: s.op, value: JSON.stringify(s.value) });
-        out.push('- extendedWaitUntil:', '    visible:', `      id: "vet-ok-${n}"`, '    timeout: 5000');
-        probe = true;
-        break;
-      }
-      case 'shot': {
-        if (probe) {
-          link('clear');
-          probe = false;
+        if (!t.vetUrl) {
+          out.push(`# expect needs vet device, which answers it: ${s.path} ${s.op} ${JSON.stringify(s.value)}`);
+          break;
         }
-        out.push('- waitForAnimationToEnd:', '    timeout: 5000', ...shot(s.name, t));
+        const id = `${name}.${++expects}`;
+        link('expect', { id, path: s.path, op: s.op, value: JSON.stringify(s.value), to: t.vetUrl });
+        out.push('- runScript:', '    file: _vet/expect.js', '    env:', `      EXPECT_ID: ${q(id)}`);
         break;
       }
+      case 'shot': out.push('- waitForAnimationToEnd:', '    timeout: 5000', ...shot(s.name, t)); break;
     }
   }
   return `${out.join('\n')}\n`;
 }
+
+/**
+ * Waits for the app's answer to one expect (vet's server holds the request until it comes) and
+ * fails the flow with the app's message. Maestro runs it with its own `http` and `json`.
+ */
+const EXPECT_SCRIPT = `// Written by vet: the app's answer to an expect step. VET_URL comes from vet device, EXPECT_ID from the step.
+const res = http.get(VET_URL + '/expect/' + encodeURIComponent(EXPECT_ID));
+const answer = json(res.body);
+if (!answer.ok) throw new Error(answer.message);
+`;
 
 /**
  * `shot <name>` on a device. With baselines: recording writes one (vet copies it out of Maestro's
@@ -182,6 +190,7 @@ function shot(name: string, t: MaestroTarget): string[] {
 export function maestroFiles(flows: Record<string, string[]>, t: MaestroTarget): Record<string, string> {
   const files: Record<string, string> = {};
   for (const [f, text] of Object.entries(supportFlows(t))) files[join('_vet', f)] = text;
+  files[join('_vet', 'expect.js')] = EXPECT_SCRIPT;
   for (const [name, lines] of Object.entries(flows)) files[`${name}.yaml`] = maestroFlow(name, lines, t);
   return files;
 }

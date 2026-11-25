@@ -8,7 +8,7 @@ import { findConflicts } from '../src/conflicts';
 import { planFor } from '../src/plan';
 import { parseFlow, parseStep } from '../src/steps';
 import { maestroFlow, supportFlows, vetLink } from '../src/maestro';
-import { handWritten, nativeApp, readJunit } from '../src/device';
+import { answerServer, handWritten, nativeApp, readJunit } from '../src/device';
 
 describe('steps', () => {
   test('parse', () => {
@@ -47,15 +47,20 @@ describe('maestro', () => {
   });
 
   test('clock, state and expect reach the dev build as vet links', () => {
-    const y = maestroFlow('f', ['clock +24h', 'clock at 2026-03-02T12:00:00Z', 'state {"prefs":{"devPro":true}}', 'expect streak == 2', 'expect save.days.length >= 1'], t);
+    const y = maestroFlow('f', ['clock +24h', 'clock at 2026-03-02T12:00:00Z', 'state {"prefs":{"devPro":true}}', 'expect streak == 2', 'expect save.days.length >= 1'], { ...t, vetUrl: 'http://127.0.0.1:9999' });
     expect(y).toContain(`openLink: "x://vet/clock?advance=${24 * 3_600_000}"`);
     expect(y).toContain(`openLink: "x://vet/clock?at=${Date.parse('2026-03-02T12:00:00Z')}"`);
     expect(y).toContain(`openLink: "${vetLink('x', 'state', { patch: '{"prefs":{"devPro":true}}' })}"`);
     expect(y).toContain('x://vet/state?patch=%7B%22prefs%22');
-    expect(y).toContain('x://vet/expect?n=1&path=streak&op=%3D%3D&value=2');
-    expect(y).toContain('id: "vet-ok-1"');
-    expect(y).toContain('x://vet/expect?n=2&path=save.days.length&op=%3E%3D&value=1');
-    expect(y).toContain('id: "vet-ok-2"');
+    expect(y).toContain('x://vet/expect?id=f.1&path=streak&op=%3D%3D&value=2&to=http%3A%2F%2F127.0.0.1%3A9999');
+    expect(y).toContain('x://vet/expect?id=f.2&path=save.days.length&op=%3E%3D&value=1');
+    expect(y).toContain('- runScript:\n    file: _vet/expect.js\n    env:\n      EXPECT_ID: "f.2"');
+  });
+
+  test('without vet device to answer it, expect says so instead of linking', () => {
+    const y = maestroFlow('f', ['expect streak == 2'], t);
+    expect(y).not.toContain('vet/expect');
+    expect(y).toContain('# expect needs vet device');
   });
 
   test('reload relaunches keeping the save; hide and show leave and come back', () => {
@@ -87,13 +92,25 @@ describe('maestro', () => {
     expect(compare).toContain('- takeScreenshot: "vet-baselines/android/new-one"');
     expect(compare).toContain('no baseline yet for new-one');
     expect(maestroFlow('f', ['shot today'], at(true))).toContain('- takeScreenshot: "vet-baselines/android/today"');
-    // The expect probe is cleared before a screenshot.
-    expect(maestroFlow('f', ['expect a == 1', 'shot today'], at(false))).toContain('x://vet/clear');
     rmSync(dir, { recursive: true, force: true });
   });
 });
 
 describe('device', () => {
+  test("the app's expect answer reaches the flow's script, whichever comes first", async () => {
+    const a = answerServer();
+    const url = `http://127.0.0.1:${a.port}/expect/${encodeURIComponent('check-in.1')}`;
+    // The script asks first and is held until the app answers.
+    const asked = fetch(url).then((r) => r.json());
+    await Bun.sleep(50);
+    await fetch(url, { method: 'POST', body: JSON.stringify({ ok: false, message: 'expected streak == 2, but it is 1' }) });
+    expect(await asked).toEqual({ ok: false, message: 'expected streak == 2, but it is 1' });
+    // The app answers first; the script still gets it.
+    await fetch(`http://127.0.0.1:${a.port}/expect/x.2`, { method: 'POST', body: '{"ok":true}' });
+    expect(await (await fetch(`http://127.0.0.1:${a.port}/expect/x.2`)).json()).toEqual({ ok: true });
+    a.stop();
+  });
+
   test("reads Maestro's JUnit report, one result per flow", () => {
     const xml = `<?xml version='1.0' encoding='UTF-8'?>
 <testsuites>

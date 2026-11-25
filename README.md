@@ -52,7 +52,7 @@ use `bun run vet <verb>`.
 | `vet screen <name>... \| --all` | Open screens, screenshot them, check them |
 | `vet drive "<step>"...` | Drive the app step by step, then check where it ends up |
 | `vet flows [<name>...]` | Run user flows on the web |
-| `vet flows --maestro <dir>` | Write the flows as Maestro YAML, for iOS and Android |
+| `vet flows --maestro <dir>` | Write the flows as Maestro YAML, for iOS and Android (to look at or hand on; to run them, `vet device`) |
 | `vet device ios\|android [<flow>...]` | Run the flows on a simulator or emulator with Maestro (see Device runs) |
 | `vet test [<file>...]` | Unit and property tests |
 | `vet proof` | `affected`, then `.vet/proof/proof.md` and screenshots for the PR |
@@ -195,15 +195,17 @@ it stays on its screen) and never in a release build:
 | `<scheme>://vet/clock?advance=<ms>` | moves its clock |
 | `<scheme>://vet/clock?at=<epoch ms>` | sets its clock |
 | `<scheme>://vet/state?patch=<URI-encoded JSON>` | patches its state, as `__vet.patch` |
-| `<scheme>://vet/expect?n=<k>&path=<p>&op=<op>&value=<JSON>` | draws an element with test id `vet-ok-<k>` once `state()` at `path` compares so to `value`, checking for up to 3 s; if it never does, `vet-fail-<k>` showing what it found |
-| `<scheme>://vet/clear` | removes that element (vet sends it before a screenshot) |
+| `<scheme>://vet/expect?id=<id>&path=<p>&op=<op>&value=<JSON>&to=<url>` | checks that `state()` at `path` compares so to `value` (`==`, `!=`, `>`, `>=`, `<`, `<=`, as on the web), for up to 3 s, then POSTs `{"ok": true}` or `{"ok": false, "message": "expected … but it is …"}` to `<url>/expect/<id>` |
+
+For `expect`, vet serves `<url>` during the run (on Android through `adb reverse`), and the flow
+waits for the app's answer in a script, failing with the app's message. Nothing is drawn on screen.
 
 Give the dev build a scheme of its own when it installs beside the store build, or Android may
 ask which app should open the link.
 
 **Hand-written flows** get these parameters, so they can start the same build the same way:
 `APP_ID`, `APP_SCHEME`, `DEV_SERVER` and `DEV_CLIENT_LINK` (empty for `--release`), `VET_READY`,
-`VET_PLATFORM`, `RECORD_BASELINES`, plus `native.env`. A screenshot they take at
+`VET_PLATFORM`, `VET_URL`, `RECORD_BASELINES`, plus `native.env`. A screenshot they take at
 `vet-baselines/<platform>/<name>` is copied into the baselines on `--record`.
 
 ## Not yet

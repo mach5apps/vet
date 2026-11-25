@@ -202,6 +202,45 @@ function collectBaselines(outDir: string, baselines: string, log: (s: string) =>
   return n;
 }
 
+/**
+ * Where the app's dev build answers `expect` steps for one run: it POSTs to /expect/<id>, and the
+ * flow's script GETs the same path, held open until the answer comes (or 8 s pass).
+ */
+export function answerServer() {
+  const answers = new Map<string, unknown>();
+  const waiting = new Map<string, (a: unknown) => void>();
+  const server = Bun.serve({
+    port: 0,
+    hostname: '127.0.0.1',
+    async fetch(req) {
+      const id = decodeURIComponent(new URL(req.url).pathname.replace(/^\/expect\//, ''));
+      if (req.method === 'POST') {
+        const a = await req.json().catch(() => ({ ok: false, message: 'the app sent an answer vet could not read' }));
+        const w = waiting.get(id);
+        if (w) {
+          waiting.delete(id);
+          w(a);
+        } else answers.set(id, a);
+        return new Response('ok');
+      }
+      let a = answers.get(id);
+      answers.delete(id);
+      a ??= await new Promise((done) => {
+        const timer = setTimeout(() => {
+          waiting.delete(id);
+          done({ ok: false, message: `the app never answered expect ${id}: is this a dev build that handles vet links (<scheme>://vet/...)?` });
+        }, 8000);
+        waiting.set(id, (x) => {
+          clearTimeout(timer);
+          done(x);
+        });
+      });
+      return Response.json(a);
+    },
+  });
+  return { port: server.port as number, stop: () => server.stop(true) };
+}
+
 export async function deviceRun(cfg: Loaded, o: DeviceOptions): Promise<Result[]> {
   const native = cfg.native;
   if (!native) throw new Setup('vet.config.ts has no `native` section, so vet does not know how to run the app on a device. See "Device runs" in vet\'s README.');
@@ -225,11 +264,14 @@ export async function deviceRun(cfg: Loaded, o: DeviceOptions): Promise<Result[]
   }
 
   const port = deviceSpec(cfg).port;
+  const answers = answerServer();
+  // Both platforms reach it as this machine's loopback: Android through adb reverse.
+  const vetUrl = `http://127.0.0.1:${answers.port}`;
   if (o.platform === 'android') {
     steadyAndroid(adb!, device);
     // The emulator reaches this machine over adb rather than its own NAT (10.0.2.2), which degrades
     // after a few hours: a big streamed dev bundle arrives broken and requests start failing.
-    for (const p of [...(o.release ? [] : [port]), ...(native.reverse ?? [])]) spawnSync(adb!, ['-s', device, 'reverse', `tcp:${p}`, `tcp:${p}`], { stdio: 'ignore' });
+    for (const p of [...(o.release ? [] : [port]), answers.port, ...(native.reverse ?? [])]) spawnSync(adb!, ['-s', device, 'reverse', `tcp:${p}`, `tcp:${p}`], { stdio: 'ignore' });
   } else steadyIos(device);
 
   let devServer: string | undefined;
@@ -255,7 +297,7 @@ export async function deviceRun(cfg: Loaded, o: DeviceOptions): Promise<Result[]
   const names = o.flows.length ? o.flows : Object.keys(all);
   for (const n of names) if (!all[n]) throw new Setup(`No flow "${n}". Flows: ${Object.keys(all).join(', ')}`);
   const baselines = resolve(cfg.appDir, native.baselines ?? join(cfg.flows ?? 'flows', 'baselines'));
-  const target: MaestroTarget = { ...app, devServer, ready: native.ready, platform: o.platform, flowDir, baselines: { dir: baselines, record: !!o.record, threshold: native.threshold ?? 97 } };
+  const target: MaestroTarget = { ...app, devServer, ready: native.ready, platform: o.platform, flowDir, vetUrl, baselines: { dir: baselines, record: !!o.record, threshold: native.threshold ?? 97 } };
   const files = maestroFiles(Object.fromEntries(names.map((n) => [n, parseFlow(all[n]).lines])), target);
   for (const [f, text] of Object.entries(files)) {
     mkdirSync(dirname(join(flowDir, f)), { recursive: true });
@@ -273,6 +315,7 @@ export async function deviceRun(cfg: Loaded, o: DeviceOptions): Promise<Result[]
     DEV_SERVER: devServer ?? '',
     DEV_CLIENT_LINK: devServer ? `exp+${app.slug}://expo-development-client/?url=${encodeURIComponent(devServer)}&disableOnboarding=1` : '',
     VET_READY: native.ready,
+    VET_URL: vetUrl,
     RECORD_BASELINES: String(!!o.record),
   };
   const junit = join(root, 'report.xml');
@@ -294,6 +337,7 @@ export async function deviceRun(cfg: Loaded, o: DeviceOptions): Promise<Result[]
     }
   };
   await Promise.all([pump(p.stdout), pump(p.stderr), p.exited]);
+  answers.stop();
   const text = log.join('');
   writeFileSync(join(root, 'maestro.log'), text);
 
