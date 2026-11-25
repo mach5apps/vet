@@ -1,6 +1,6 @@
 // Jobs and how a run reports them: a line per job for people, JSON for agents.
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { cpus } from 'node:os';
+import { cpus, totalmem } from 'node:os';
 import { join } from 'node:path';
 
 import type { Finding } from './checks';
@@ -16,6 +16,8 @@ export interface Result {
   output?: string;
   shots?: string[];
   skipped?: string;
+  /** Failed, then passed when run again alone: it passes, and is reported so someone fixes it. */
+  flaky?: string;
 }
 
 export interface Job {
@@ -23,30 +25,51 @@ export interface Job {
   run(): Promise<Omit<Result, 'name' | 'ms' | 'failing'> & { ok: boolean }>;
 }
 
-export const jobs = (n = cpus().length) => Math.max(1, n);
+/**
+ * Browser jobs to run at once: one per core, but no more than one per 2 GB of memory. Each job loads
+ * and parses the whole app in its own browser context; past that, jobs starve each other and wait
+ * steps time out (8 jobs on an 8 GB machine did).
+ */
+export const jobs = (n = Math.min(cpus().length, Math.floor(totalmem() / 2 ** 31))) => Math.max(1, n);
 
 /** Runs commands and browser jobs together; at most `limit` browser jobs at once. */
-export async function runAll(cfg: Loaded, list: Job[], opts: { limit?: number; onDone?: (r: Result) => void } = {}): Promise<Result[]> {
+async function once(cfg: Loaded, job: Job): Promise<Result> {
+  const t = Date.now();
+  try {
+    const out = await job.run();
+    const failing = out.findings.filter((f) => f.level === 'error' && !(cfg.allow ?? []).includes(f.rule)).length;
+    return { ...out, name: job.name, ms: Date.now() - t, failing, ok: out.ok && failing === 0 };
+  } catch (e) {
+    return { name: job.name, ok: false, ms: Date.now() - t, findings: [], failing: 1, output: (e as Error).message.split('\n').slice(0, 12).join('\n') };
+  }
+}
+
+/**
+ * Runs jobs, at most `limit` at once. With `retry`, a job that failed runs once more, alone, after
+ * the rest: if it passes then, it passes as flaky (with the first failure kept), so load or a race
+ * can't fail a run, and the flake is still reported. A real failure fails both times.
+ */
+export async function runAll(cfg: Loaded, list: Job[], opts: { limit?: number; retry?: boolean; onDone?: (r: Result) => void } = {}): Promise<Result[]> {
   const limit = opts.limit ?? jobs();
   const results: Result[] = new Array(list.length);
+  const failed: number[] = [];
   let next = 0;
   const worker = async () => {
     while (next < list.length) {
       const i = next++;
-      const t = Date.now();
-      let r: Result;
-      try {
-        const out = await list[i].run();
-        const failing = out.findings.filter((f) => f.level === 'error' && !(cfg.allow ?? []).includes(f.rule)).length;
-        r = { ...out, name: list[i].name, ms: Date.now() - t, failing, ok: out.ok && failing === 0 };
-      } catch (e) {
-        r = { name: list[i].name, ok: false, ms: Date.now() - t, findings: [], failing: 1, output: (e as Error).message.split('\n').slice(0, 12).join('\n') };
-      }
+      const r = await once(cfg, list[i]);
       results[i] = r;
-      opts.onDone?.(r);
+      if (!r.ok && opts.retry) failed.push(i);
+      else opts.onDone?.(r);
     }
   };
   await Promise.all(Array.from({ length: Math.min(limit, list.length) }, worker));
+  for (const i of failed) {
+    const first = results[i];
+    const again = await once(cfg, list[i]);
+    results[i] = again.ok ? { ...again, flaky: (first.output ?? `${first.failing} failing`).split('\n')[0] } : first;
+    opts.onDone?.(results[i]);
+  }
   return results;
 }
 
@@ -66,8 +89,8 @@ export function command(name: string, cwd: string, cmd: string[], env: Record<st
 const secs = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
 
 export function line(r: Result): string {
-  const mark = r.skipped ? '-' : r.ok ? '✓' : '✗';
-  const extra = r.skipped ? ` (${r.skipped})` : r.findings.length ? ` · ${r.failing} failing, ${r.findings.length - r.failing} noted` : '';
+  const mark = r.skipped ? '-' : r.ok ? (r.flaky ? '~' : '✓') : '✗';
+  const extra = r.skipped ? ` (${r.skipped})` : r.flaky ? ` (flaky: failed, then passed alone: ${r.flaky})` : r.findings.length ? ` · ${r.failing} failing, ${r.findings.length - r.failing} noted` : '';
   return `${mark} ${r.name.padEnd(28)} ${secs(r.ms).padStart(6)}${extra}`;
 }
 
@@ -87,7 +110,8 @@ export function report(cfg: Loaded, verb: string, results: Result[], started: nu
   if (json) console.log(JSON.stringify(summary, null, 2));
   else {
     for (const r of results) if (r.findings.length || (!r.ok && r.output) || r.shots?.length) console.log(`\n${r.name}\n${details(r).join('\n')}`);
-    console.log(`\n${ok ? 'PASS' : 'FAIL'} ${verb} in ${secs(Date.now() - started)}`);
+    const flaky = results.filter((r) => r.flaky).length;
+    console.log(`\n${ok ? 'PASS' : 'FAIL'} ${verb} in ${secs(Date.now() - started)}${flaky ? ` (${flaky} flaky: see the ~ lines)` : ''}`);
   }
   return ok ? 0 : 1;
 }

@@ -88,11 +88,14 @@ async function browserJobs(cfg: Loaded, screens: string[], flows: string[], fres
   ];
 }
 
-/** Commands first (they need no server), browser jobs beside them. */
+/**
+ * Commands first (they need no server), browser jobs beside them. A browser job that fails gets one
+ * more run alone (see runAll): load on a small machine shouldn't fail a gate, but a flake is shown.
+ */
 async function execute(cfg: Loaded, commands: Job[], browser: () => Promise<Job[]>): Promise<Result[]> {
   const onDone = (r: Result) => say(line(r));
   const cmd = runAll(cfg, commands, { limit: commands.length || 1, onDone });
-  const web = browser().then((b) => runAll(cfg, b, { limit, onDone }));
+  const web = browser().then((b) => runAll(cfg, b, { limit, retry: true, onDone }));
   const results = [...(await cmd), ...(await web)];
   await close();
   return results;
@@ -224,7 +227,7 @@ async function main(): Promise<number> {
         '',
         '| Check | Result | Time | Why it ran |',
         '| --- | --- | --- | --- |',
-        ...results.map((r) => `| ${r.name} | ${r.ok ? 'pass' : `**fail** (${r.failing})`} | ${(r.ms / 1000).toFixed(1)} s | ${info.reasons[r.name] ?? (r.name === 'typecheck' ? 'source changed' : '')} |`),
+        ...results.map((r) => `| ${r.name} | ${r.ok ? (r.flaky ? `pass (**flaky**: ${r.flaky.replace(/\|/g, '/')})` : 'pass') : `**fail** (${r.failing})`} | ${(r.ms / 1000).toFixed(1)} s | ${info.reasons[r.name] ?? (r.name === 'typecheck' ? 'source changed' : '')} |`),
         '',
         shots.length ? `Screenshots (look at each before you claim the change works): ${shots.map((s) => basename(s)).join(', ')}` : 'No screens affected.',
         '',
