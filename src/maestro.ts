@@ -43,11 +43,18 @@ export interface MaestroTarget {
 
 const q = (s: string) => JSON.stringify(s);
 const regex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const sel = (t: Target, contains?: string) => {
+const sel = (t: Target, contains?: string, indent = 4) => {
   const lines = 'id' in t ? [`id: ${q(t.id)}`] : [`text: ${q(`.*${regex(t.text)}.*`)}`];
   if (contains !== undefined) lines.push(`text: ${q(`.*${regex(contains)}.*`)}`);
-  return lines.map((l) => `    ${l}`).join('\n');
+  return lines.map((l) => `${' '.repeat(indent)}${l}`).join('\n');
 };
+
+/**
+ * Scrolls until the target is on screen, as Playwright does before it acts on an element: Maestro
+ * only finds what is on screen, so a button below the fold (or under the keyboard) is "not found".
+ * Returns at once when it is already there.
+ */
+const reach = (t: Target) => ['- scrollUntilVisible:', '    element:', sel(t, undefined, 6), '    timeout: 10000'].join('\n');
 
 /** A vet link: the app's dev build acts on it and stays on the screen it was on. */
 export const vetLink = (scheme: string, command: string, params: Record<string, string | number> = {}) => {
@@ -55,9 +62,14 @@ export const vetLink = (scheme: string, command: string, params: Record<string, 
   return `${scheme}://vet/${command}${query ? `?${query}` : ''}`;
 };
 
-/** The dev client's link that loads the app from Metro. `disableOnboarding` skips its intro sheet. */
+/**
+ * The dev client's link that loads the app from Metro, set up for a test run: no intro sheet
+ * (`disableOnboarding`), no floating tools button over the app's own header buttons, and no dev menu
+ * opening at launch. The `__expo_*` switches last for that process only, so a person using the
+ * same build keeps their settings.
+ */
 export const devClientLink = (slug: string, server: string) =>
-  `exp+${slug}://expo-development-client/?url=${encodeURIComponent(server)}&disableOnboarding=1`;
+  `exp+${slug}://expo-development-client/?url=${encodeURIComponent(server)}&disableOnboarding=1&__expo_disable_fab=1&__expo_disable_auto_launch=1`;
 
 function waitReady(t: MaestroTarget, timeout: number): string[] {
   return t.ready ? ['- extendedWaitUntil:', '    visible:', `      id: ${q(t.ready)}`, `    timeout: ${timeout}`] : ['- waitForAnimationToEnd:', '    timeout: 15000'];
@@ -118,11 +130,11 @@ export function maestroFlow(name: string, lines: string[], t: MaestroTarget): st
         if (path !== '' || i > 0) out.push(`- openLink: ${q(`${t.scheme}://${path}`)}`);
         break;
       }
-      case 'tap': out.push('- tapOn:', sel(s.target)); break;
+      case 'tap': out.push(reach(s.target), '- tapOn:', sel(s.target)); break;
       case 'see': out.push('- assertVisible:', sel(s.target, s.text)); break;
       case 'gone': out.push('- assertNotVisible:', sel(s.target)); break;
       case 'label': out.push('- assertVisible:', sel(s.target, s.text)); break;
-      case 'type': out.push('- tapOn:', sel(s.target), '- eraseText', `- inputText: ${q(s.text)}`); break;
+      case 'type': out.push(reach(s.target), '- tapOn:', sel(s.target), '- eraseText', `- inputText: ${q(s.text)}`); break;
       case 'enabled':
       case 'disabled':
         out.push('- assertVisible:', sel(s.target), `    enabled: ${s.kind === 'enabled'}`);
