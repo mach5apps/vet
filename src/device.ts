@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 
 import type { Loaded, NativeApp } from './config';
-import { maestroFiles, type MaestroTarget, type Platform } from './maestro';
+import { devClientLink, maestroFiles, type MaestroTarget, type Platform } from './maestro';
 import { flowFiles } from './plan';
 import type { Result } from './run';
 import { deviceSpec, ensure } from './server';
@@ -313,7 +313,7 @@ export async function deviceRun(cfg: Loaded, o: DeviceOptions): Promise<Result[]
     APP_ID: app.appId,
     APP_SCHEME: app.scheme,
     DEV_SERVER: devServer ?? '',
-    DEV_CLIENT_LINK: devServer ? `exp+${app.slug}://expo-development-client/?url=${encodeURIComponent(devServer)}&disableOnboarding=1` : '',
+    DEV_CLIENT_LINK: devServer ? devClientLink(app.slug, devServer) : '',
     VET_READY: native.ready,
     VET_URL: vetUrl,
     RECORD_BASELINES: String(!!o.record),

@@ -41,6 +41,12 @@ describe('maestro', () => {
     expect(y).toContain('- eraseText\n- inputText: "90"');
   });
 
+  test('tap and type scroll their target into view first, as Playwright does', () => {
+    const y = maestroFlow('f', ['tap save', 'type note hi'], t);
+    expect(y).toContain('- scrollUntilVisible:\n    element:\n      id: "save"\n    timeout: 10000\n- tapOn:\n    id: "save"');
+    expect(y).toContain('- scrollUntilVisible:\n    element:\n      id: "note"\n    timeout: 10000\n- tapOn:\n    id: "note"\n- eraseText');
+  });
+
   test('the first open / is the launch itself', () => {
     expect(maestroFlow('f', ['open /', 'tap a'], t)).not.toContain('openLink: "x://"');
     expect(maestroFlow('f', ['tap a', 'open /'], t)).toContain('openLink: "x://"');
@@ -73,7 +79,7 @@ describe('maestro', () => {
   test('a dev build starts from its dev-client link and waits for the ready id; a release build launches', () => {
     const dev = supportFlows({ ...t, devServer: 'http://localhost:8082' });
     expect(dev['launch.yaml']).toContain('- clearState');
-    expect(dev['launch.yaml']).toContain('openLink: "exp+x://expo-development-client/?url=http%3A%2F%2Flocalhost%3A8082&disableOnboarding=1"');
+    expect(dev['launch.yaml']).toContain('openLink: "exp+x://expo-development-client/?url=http%3A%2F%2Flocalhost%3A8082&disableOnboarding=1&__expo_disable_fab=1&__expo_disable_auto_launch=1"');
     expect(dev['launch.yaml']).toContain('id: "home"');
     expect(dev['relaunch.yaml']).not.toContain('clearState');
     expect(dev['relaunch.yaml']).toContain('exp+x://');

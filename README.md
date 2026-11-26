@@ -157,7 +157,7 @@ A run:
    Maestro's screenshots and logs are in `.vet/device/<platform>/out/` and `maestro.log`.
 
 Each flow starts from a clean install: `clearState` (and the keychain on iOS), then the dev
-client's link to Metro (`exp+<slug>://expo-development-client/?url=…&disableOnboarding=1`), which
+client's link to Metro (`exp+<slug>://expo-development-client/?url=…&disableOnboarding=1&__expo_disable_fab=1&__expo_disable_auto_launch=1`: no intro sheet, and no floating tools button or dev menu over the app), which
 also skips the dev menu's intro sheet. Launching first and linking second races the dev launcher,
 which then drops the link, so the link is the launch. It waits for `native.ready` and retries a
 launch that hangs. `reload` stops the app and starts it the same way without clearing it.
