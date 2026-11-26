@@ -1,0 +1,196 @@
+// The step language as Maestro YAML, so a .flow file written once runs on the web (Playwright) and
+// on an iOS simulator or Android emulator (Maestro). `vet device` writes and runs these files;
+// `vet flows --maestro <dir>` only writes them.
+//
+// On a phone vet can't call `window.__vet`, so `clock`, `state` and `expect` reach the app's dev
+// build as deep links on its own scheme (the app handles them; see "Device runs" in the README):
+//
+//   <scheme>://vet/clock?advance=<ms>      move the clock
+//   <scheme>://vet/clock?at=<epoch ms>     set the clock
+//   <scheme>://vet/state?patch=<json>      patch the state (URI-encoded JSON)
+//   <scheme>://vet/expect?id=<id>&path=<p>&op=<op>&value=<json>&to=<url>
+//                                          check the state at <path> compares so (for up to 3 s), then
+//                                          POST {"ok":bool,"message":"..."} to <url>/expect/<id>
+//
+// `vet device` serves <url> for the run; the flow waits for the app's answer in a script
+// (_vet/expect.js) and fails with the app's message. Nothing is drawn on screen.
+import { existsSync } from 'node:fs';
+import { join, relative } from 'node:path';
+
+import { parseStep, type Target } from './steps';
+
+export type Platform = 'ios' | 'android';
+
+export interface MaestroTarget {
+  /** The bundle id (iOS) or package (Android) of the build on the device. */
+  appId: string;
+  /** The URL scheme that build answers: routes and vet's links go to it. */
+  scheme: string;
+  /** The app's slug: a dev client answers `exp+<slug>://expo-development-client/`. */
+  slug: string;
+  /** Metro's URL as the device reaches it, for a dev build. Without it, the build is a release build. */
+  devServer?: string;
+  /** A test id that is on screen once the app has started: launches wait for it. */
+  ready?: string;
+  /** Screenshot baselines (`shot <name>` on a device): the directory per platform, and whether to record. */
+  baselines?: { dir: string; record: boolean; threshold: number };
+  /** Where the flow files are written: baseline paths are relative to it. */
+  flowDir?: string;
+  /** vet's answer server, as the device reaches it: without it `expect` can't run and says so. */
+  vetUrl?: string;
+  platform?: Platform;
+}
+
+const q = (s: string) => JSON.stringify(s);
+const regex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const sel = (t: Target, contains?: string) => {
+  const lines = 'id' in t ? [`id: ${q(t.id)}`] : [`text: ${q(`.*${regex(t.text)}.*`)}`];
+  if (contains !== undefined) lines.push(`text: ${q(`.*${regex(contains)}.*`)}`);
+  return lines.map((l) => `    ${l}`).join('\n');
+};
+
+/** A vet link: the app's dev build acts on it and stays on the screen it was on. */
+export const vetLink = (scheme: string, command: string, params: Record<string, string | number> = {}) => {
+  const query = Object.entries(params).map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&');
+  return `${scheme}://vet/${command}${query ? `?${query}` : ''}`;
+};
+
+/** The dev client's link that loads the app from Metro. `disableOnboarding` skips its intro sheet. */
+export const devClientLink = (slug: string, server: string) =>
+  `exp+${slug}://expo-development-client/?url=${encodeURIComponent(server)}&disableOnboarding=1`;
+
+function waitReady(t: MaestroTarget, timeout: number): string[] {
+  return t.ready ? ['- extendedWaitUntil:', '    visible:', `      id: ${q(t.ready)}`, `    timeout: ${timeout}`] : ['- waitForAnimationToEnd:', '    timeout: 15000'];
+}
+
+/**
+ * Starting the app. A dev build is started by its dev-client link, not launchApp: clearState also
+ * wipes the dev client's remembered server, and launching first then linking races the launcher,
+ * which drops the link. A dev build can hang on "Loading from…" when a streamed bundle arrives
+ * broken, so the launch is retried.
+ */
+function start(t: MaestroTarget): string[] {
+  if (!t.devServer) return ['- launchApp:', '    stopApp: true', ...waitReady(t, 30_000)];
+  return [
+    '- retry:',
+    '    maxRetries: 2',
+    '    commands:',
+    '      - stopApp',
+    `      - openLink: ${q(devClientLink(t.slug, t.devServer))}`,
+    ...waitReady(t, 60_000).map((l) => `      ${l}`),
+  ];
+}
+
+/** Subflows every generated flow uses, by file name (they sit in `_vet/` beside the flows). */
+export function supportFlows(t: MaestroTarget): Record<string, string> {
+  const head = [`appId: ${t.appId}`, '---'];
+  return {
+    // A clean install's state, then started.
+    'launch.yaml': [
+      ...head,
+      '- stopApp',
+      '- clearState',
+      '- runFlow:',
+      '    when:',
+      '      platform: iOS',
+      '    commands:',
+      '      - clearKeychain',
+      ...start(t),
+      '',
+    ].join('\n'),
+    // Stopped and started again, keeping what the app saved: `reload`.
+    'relaunch.yaml': [...head, '- stopApp', ...start(t), ''].join('\n'),
+  };
+}
+
+/** A .flow file's steps as a Maestro flow. Steps Maestro can't do say so in a comment. */
+export function maestroFlow(name: string, lines: string[], t: MaestroTarget): string {
+  const out = [`appId: ${t.appId}`, `name: ${q(name)}`, '---', '- runFlow: _vet/launch.yaml'];
+  let expects = 0;
+  const link = (command: string, params?: Record<string, string | number>) => out.push(`- openLink: ${q(vetLink(t.scheme, command, params))}`);
+  for (const [i, line] of lines.entries()) {
+    const s = parseStep(line);
+    out.push(`# ${line}`);
+    switch (s.kind) {
+      case 'open': {
+        const path = s.route.replace(/^\//, '');
+        // The launch has already opened the first screen.
+        if (path !== '' || i > 0) out.push(`- openLink: ${q(`${t.scheme}://${path}`)}`);
+        break;
+      }
+      case 'tap': out.push('- tapOn:', sel(s.target)); break;
+      case 'see': out.push('- assertVisible:', sel(s.target, s.text)); break;
+      case 'gone': out.push('- assertNotVisible:', sel(s.target)); break;
+      case 'label': out.push('- assertVisible:', sel(s.target, s.text)); break;
+      case 'type': out.push('- tapOn:', sel(s.target), '- eraseText', `- inputText: ${q(s.text)}`); break;
+      case 'enabled':
+      case 'disabled':
+        out.push('- assertVisible:', sel(s.target), `    enabled: ${s.kind === 'enabled'}`);
+        break;
+      case 'checked':
+      case 'unchecked':
+        out.push('- assertVisible:', sel(s.target), `    checked: ${s.kind === 'checked'}`);
+        break;
+      case 'wait': out.push('- waitForAnimationToEnd:', `    timeout: ${s.ms}`); break;
+      case 'reload': out.push('- runFlow: _vet/relaunch.yaml'); break;
+      case 'hide': out.push('- pressKey: home'); break;
+      case 'show': out.push('- launchApp:', '    stopApp: false'); break;
+      case 'clock': link('clock', { advance: s.ms }); break;
+      case 'clockAt': link('clock', { at: s.at }); break;
+      case 'state': link('state', { patch: JSON.stringify(s.patch) }); break;
+      case 'expect': {
+        if (!t.vetUrl) {
+          out.push(`# expect needs vet device, which answers it: ${s.path} ${s.op} ${JSON.stringify(s.value)}`);
+          break;
+        }
+        const id = `${name}.${++expects}`;
+        link('expect', { id, path: s.path, op: s.op, value: JSON.stringify(s.value), to: t.vetUrl });
+        out.push('- runScript:', '    file: _vet/expect.js', '    env:', `      EXPECT_ID: ${q(id)}`);
+        break;
+      }
+      case 'shot': out.push('- waitForAnimationToEnd:', '    timeout: 5000', ...shot(s.name, t)); break;
+    }
+  }
+  return `${out.join('\n')}\n`;
+}
+
+/**
+ * Waits for the app's answer to one expect (vet's server holds the request until it comes) and
+ * fails the flow with the app's message. Maestro runs it with its own `http` and `json`.
+ */
+const EXPECT_SCRIPT = `// Written by vet: the app's answer to an expect step. VET_URL comes from vet device, EXPECT_ID from the step.
+const res = http.get(VET_URL + '/expect/' + encodeURIComponent(EXPECT_ID));
+const answer = json(res.body);
+if (!answer.ok) throw new Error(answer.message);
+`;
+
+/**
+ * `shot <name>` on a device. With baselines: recording writes one (vet copies it out of Maestro's
+ * output afterwards); otherwise the screen must match the baseline, or, with none yet, is captured.
+ */
+function shot(name: string, t: MaestroTarget): string[] {
+  const b = t.baselines;
+  const platform = t.platform ?? 'device';
+  if (!b) return [`- takeScreenshot: ${q(name)}`];
+  const file = join(b.dir, platform, `${name}.png`);
+  if (b.record || !existsSync(file)) {
+    return [
+      ...(b.record ? [] : [`# no baseline yet for ${name} on ${platform}: record one with vet device ${platform} --record`]),
+      `- takeScreenshot: ${q(`vet-baselines/${platform}/${name}`)}`,
+    ];
+  }
+  const path = t.flowDir ? relative(t.flowDir, file) : file;
+  return ['- assertScreenshot:', `    path: ${q(path)}`, `    thresholdPercentage: ${b.threshold}`];
+}
+
+/**
+ * The flows as Maestro YAML without a device in mind (`vet flows --maestro <dir>`): flow files plus
+ * the `_vet/` subflows they run. A dev server URL makes them start a dev build.
+ */
+export function maestroFiles(flows: Record<string, string[]>, t: MaestroTarget): Record<string, string> {
+  const files: Record<string, string> = {};
+  for (const [f, text] of Object.entries(supportFlows(t))) files[join('_vet', f)] = text;
+  files[join('_vet', 'expect.js')] = EXPECT_SCRIPT;
+  for (const [name, lines] of Object.entries(flows)) files[`${name}.yaml`] = maestroFlow(name, lines, t);
+  return files;
+}

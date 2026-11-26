@@ -1,6 +1,6 @@
 // The step language: one action per line, the same in `vet drive`, a screen's setup and a .flow
-// file. Web runs them with Playwright; `vet flows --maestro` writes them as Maestro YAML for
-// iOS and Android.
+// file. Web runs them with Playwright (browser.ts); iOS and Android run them with Maestro
+// (maestro.ts writes them as Maestro YAML, device.ts runs them).
 //
 //   open /settings          go to a route (a fresh app, unless the page is already open)
 //   tap start               press the element with that test id
@@ -116,35 +116,4 @@ export function parseFlow(text: string): { steps: Step[]; lines: string[]; scree
   const screens = /^#\s*screens:\s*(.+)$/m.exec(text)?.[1].split(',').map((s) => s.trim()).filter(Boolean) ?? [];
   const lines = text.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
   return { steps: lines.map(parseStep), lines, screens };
-}
-
-/** The same steps for Maestro (iOS and Android). Steps Maestro cannot do become comments to fill in. */
-export function toMaestro(appId: string, scheme: string, lines: string[]): string {
-  const out = [`appId: ${appId}`, '---', '- launchApp:', '    clearState: true'];
-  for (const line of lines) {
-    const s = parseStep(line);
-    const sel = (t: Target) => ('id' in t ? `id: "${t.id}"` : `text: "${t.text}"`);
-    switch (s.kind) {
-      case 'open': out.push(`- openLink: "${scheme}://${s.route.replace(/^\//, '')}"`); break;
-      case 'tap': out.push(`- tapOn:\n    ${sel(s.target)}`); break;
-      case 'see': out.push(`- assertVisible:\n    ${sel(s.target)}`); break;
-      case 'gone': out.push(`- assertNotVisible:\n    ${sel(s.target)}`); break;
-      case 'type': out.push(`- tapOn:\n    ${sel(s.target)}`, `- inputText: "${s.text}"`); break;
-      case 'wait': out.push(`- waitForAnimationToEnd:\n    timeout: ${s.ms}`); break;
-      case 'reload': out.push('- stopApp', '- launchApp'); break;
-      case 'shot': out.push(`- takeScreenshot: ${s.name}`); break;
-      case 'clock': out.push(`- openLink: "${scheme}://vet/clock?ms=${s.ms}"  # dev builds only`); break;
-      case 'state': out.push(`# state patch: set up through a dev-build deep link (not yet wired): ${JSON.stringify(s.patch)}`); break;
-      case 'hide': out.push('- pressKey: home'); break;
-      case 'show': out.push('- launchApp'); break;
-      case 'label': out.push(`- assertVisible:\n    ${sel(s.target)}  # label contains "${s.text}"`); break;
-      case 'enabled': out.push(`- assertVisible:\n    ${sel(s.target)}\n    enabled: true`); break;
-      case 'disabled': out.push(`- assertVisible:\n    ${sel(s.target)}\n    enabled: false`); break;
-      case 'checked': out.push(`- assertVisible:\n    ${sel(s.target)}\n    checked: true`); break;
-      case 'unchecked': out.push(`- assertVisible:\n    ${sel(s.target)}\n    checked: false`); break;
-      case 'clockAt': out.push(`# clock at ${new Date(s.at).toISOString()}: dev builds only`); break;
-      case 'expect': out.push(`# expect ${s.path} ${s.op} ${JSON.stringify(s.value)}: web only (needs the app's state)`); break;
-    }
-  }
-  return out.join('\n') + '\n';
 }

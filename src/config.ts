@@ -30,6 +30,39 @@ export interface VetConfig {
   flows?: string;
   /** Finding rules to report but not count (e.g. ["target-size"] while a fix waits). */
   allow?: string[];
+  /** Running the flows on an iOS simulator or Android emulator with Maestro (`vet device`). */
+  native?: Native;
+}
+
+/** The build on the device: what Maestro launches, and the scheme its links go to. */
+export interface NativeApp {
+  appId: string;
+  scheme: string;
+  slug: string;
+}
+
+export interface Native {
+  /**
+   * The build to drive. Defaults to app.json's bundle id (iOS) or package (Android), scheme and slug.
+   * A function gets the platform and whether it is a release build, for a dev variant's own id.
+   */
+  app?: Partial<NativeApp> | ((o: { platform: 'ios' | 'android'; release: boolean }) => Partial<NativeApp>);
+  /** A test id on screen once the app has started. Every launch waits for it. */
+  ready: string;
+  /** Metro for the dev build, started like the web server and reused. `{port}` is replaced. */
+  server?: { command: string[]; port: number; env?: Record<string, string> };
+  /** Run before the suite, from the app (reset a test account, seed a backend). Failing stops the run. */
+  before?: string[];
+  /** Parameters for every flow (`maestro test -e`), and the environment of `before`. */
+  env?: Record<string, string>;
+  /** Android: more ports to `adb reverse` besides Metro's (a local backend's, say). */
+  reverse?: number[];
+  /** A directory of hand-written Maestro flows (`*.yaml`, not under `subflows/`) to run beside the .flow files. */
+  maestro?: string;
+  /** Where `shot` baselines live, per platform (`<dir>/<platform>/<name>.png`). Default flows/baselines. */
+  baselines?: string;
+  /** Similarity a screenshot must reach against its baseline, in percent. Default 97. */
+  threshold?: number;
 }
 
 export interface Loaded extends VetConfig {

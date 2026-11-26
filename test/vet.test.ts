@@ -6,7 +6,9 @@ import { dirname, join, resolve } from 'node:path';
 import { loadConfig } from '../src/config';
 import { findConflicts } from '../src/conflicts';
 import { planFor } from '../src/plan';
-import { parseFlow, parseStep, toMaestro } from '../src/steps';
+import { parseFlow, parseStep } from '../src/steps';
+import { maestroFlow, supportFlows, vetLink } from '../src/maestro';
+import { answerServer, handWritten, nativeApp, readJunit } from '../src/device';
 
 describe('steps', () => {
   test('parse', () => {
@@ -24,12 +26,127 @@ describe('steps', () => {
     expect(f.screens).toEqual(['beacon', 'done']);
     expect(f.lines).toEqual(['open /', 'tap start']);
   });
+});
 
-  test('maestro', () => {
-    const y = toMaestro('com.x', 'x', ['open /settings', 'tap reset', 'see "Reset progress?"']);
+describe('maestro', () => {
+  const t = { appId: 'com.x.dev', scheme: 'x', slug: 'x', ready: 'home' };
+
+  test('steps become Maestro commands, after a clean launch', () => {
+    const y = maestroFlow('reset', ['open /settings', 'tap reset', 'see "Reset progress?"', 'see status "Feeding"', 'type goal 90'], t);
+    expect(y.startsWith('appId: com.x.dev\nname: "reset"\n---\n- runFlow: _vet/launch.yaml\n')).toBe(true);
     expect(y).toContain('openLink: "x://settings"');
     expect(y).toContain('id: "reset"');
-    expect(y).toContain('text: "Reset progress?"');
+    expect(y).toContain('text: ".*Reset progress\\\\?.*"');
+    expect(y).toMatch(/id: "status"\n {4}text: "\.\*Feeding\.\*"/);
+    expect(y).toContain('- eraseText\n- inputText: "90"');
+  });
+
+  test('the first open / is the launch itself', () => {
+    expect(maestroFlow('f', ['open /', 'tap a'], t)).not.toContain('openLink: "x://"');
+    expect(maestroFlow('f', ['tap a', 'open /'], t)).toContain('openLink: "x://"');
+  });
+
+  test('clock, state and expect reach the dev build as vet links', () => {
+    const y = maestroFlow('f', ['clock +24h', 'clock at 2026-03-02T12:00:00Z', 'state {"prefs":{"devPro":true}}', 'expect streak == 2', 'expect save.days.length >= 1'], { ...t, vetUrl: 'http://127.0.0.1:9999' });
+    expect(y).toContain(`openLink: "x://vet/clock?advance=${24 * 3_600_000}"`);
+    expect(y).toContain(`openLink: "x://vet/clock?at=${Date.parse('2026-03-02T12:00:00Z')}"`);
+    expect(y).toContain(`openLink: "${vetLink('x', 'state', { patch: '{"prefs":{"devPro":true}}' })}"`);
+    expect(y).toContain('x://vet/state?patch=%7B%22prefs%22');
+    expect(y).toContain('x://vet/expect?id=f.1&path=streak&op=%3D%3D&value=2&to=http%3A%2F%2F127.0.0.1%3A9999');
+    expect(y).toContain('x://vet/expect?id=f.2&path=save.days.length&op=%3E%3D&value=1');
+    expect(y).toContain('- runScript:\n    file: _vet/expect.js\n    env:\n      EXPECT_ID: "f.2"');
+  });
+
+  test('without vet device to answer it, expect says so instead of linking', () => {
+    const y = maestroFlow('f', ['expect streak == 2'], t);
+    expect(y).not.toContain('vet/expect');
+    expect(y).toContain('# expect needs vet device');
+  });
+
+  test('reload relaunches keeping the save; hide and show leave and come back', () => {
+    const y = maestroFlow('f', ['reload', 'hide', 'show'], t);
+    expect(y).toContain('- runFlow: _vet/relaunch.yaml');
+    expect(y).toContain('- pressKey: home');
+    expect(y).toContain('- launchApp:\n    stopApp: false');
+  });
+
+  test('a dev build starts from its dev-client link and waits for the ready id; a release build launches', () => {
+    const dev = supportFlows({ ...t, devServer: 'http://localhost:8082' });
+    expect(dev['launch.yaml']).toContain('- clearState');
+    expect(dev['launch.yaml']).toContain('openLink: "exp+x://expo-development-client/?url=http%3A%2F%2Flocalhost%3A8082&disableOnboarding=1"');
+    expect(dev['launch.yaml']).toContain('id: "home"');
+    expect(dev['relaunch.yaml']).not.toContain('clearState');
+    expect(dev['relaunch.yaml']).toContain('exp+x://');
+    const release = supportFlows(t);
+    expect(release['launch.yaml']).toContain('- launchApp:');
+    expect(release['launch.yaml']).not.toContain('exp+x://');
+  });
+
+  test('shots compare against a baseline when there is one, record when asked, capture when there is none', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vet-baselines-'));
+    mkdirSync(join(dir, 'android'));
+    writeFileSync(join(dir, 'android', 'today.png'), '');
+    const at = (record: boolean) => ({ ...t, platform: 'android' as const, flowDir: join(dir, 'gen'), baselines: { dir, record, threshold: 95 } });
+    const compare = maestroFlow('f', ['shot today', 'shot new-one'], at(false));
+    expect(compare).toContain('- assertScreenshot:\n    path: "../android/today.png"\n    thresholdPercentage: 95');
+    expect(compare).toContain('- takeScreenshot: "vet-baselines/android/new-one"');
+    expect(compare).toContain('no baseline yet for new-one');
+    expect(maestroFlow('f', ['shot today'], at(true))).toContain('- takeScreenshot: "vet-baselines/android/today"');
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe('device', () => {
+  test("the app's expect answer reaches the flow's script, whichever comes first", async () => {
+    const a = answerServer();
+    const url = `http://127.0.0.1:${a.port}/expect/${encodeURIComponent('check-in.1')}`;
+    // The script asks first and is held until the app answers.
+    const asked = fetch(url).then((r) => r.json());
+    await Bun.sleep(50);
+    await fetch(url, { method: 'POST', body: JSON.stringify({ ok: false, message: 'expected streak == 2, but it is 1' }) });
+    expect(await asked).toEqual({ ok: false, message: 'expected streak == 2, but it is 1' });
+    // The app answers first; the script still gets it.
+    await fetch(`http://127.0.0.1:${a.port}/expect/x.2`, { method: 'POST', body: '{"ok":true}' });
+    expect(await (await fetch(`http://127.0.0.1:${a.port}/expect/x.2`)).json()).toEqual({ ok: true });
+    a.stop();
+  });
+
+  test("reads Maestro's JUnit report, one result per flow", () => {
+    const xml = `<?xml version='1.0' encoding='UTF-8'?>
+<testsuites>
+  <testsuite name="Test Suite" device="emulator-5554" tests="3" failures="1" time="40">
+    <testcase id="check-in" name="check-in" classname="check-in" time="12.5" status="SUCCESS"/>
+    <testcase id="settings" name="settings" classname="settings" time="20.1" status="ERROR">
+      <failure>Element not found: Id matching regex: vet-ok-1 &amp; more</failure>
+    </testcase>
+    <testcase id="pro" name="pro" classname="pro" time="7" status="SUCCESS">
+    </testcase>
+  </testsuite>
+</testsuites>`;
+    expect(readJunit(xml)).toEqual([
+      { name: 'check-in', ok: true, ms: 12_500, failure: undefined },
+      { name: 'settings', ok: false, ms: 20_100, failure: 'Element not found: Id matching regex: vet-ok-1 & more' },
+      { name: 'pro', ok: true, ms: 7000, failure: undefined },
+    ]);
+  });
+
+  test('hand-written flows skip subflows and the workspace config', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vet-maestro-'));
+    for (const f of ['config.yaml', 'flows/a.yaml', 'flows/deep/b.yml', 'subflows/launch.yaml', 'notes.md']) {
+      mkdirSync(dirname(join(dir, f)), { recursive: true });
+      writeFileSync(join(dir, f), '');
+    }
+    expect(handWritten(dir).map((f) => f.slice(dir.length + 1))).toEqual(['flows/a.yaml', 'flows/deep/b.yml']);
+    expect(handWritten(join(dir, 'missing'))).toEqual([]);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("the build to drive comes from app.json, then the config's native.app", async () => {
+    const cfg = await loadConfig(resolve(import.meta.dir, 'fixture'));
+    expect(await nativeApp(cfg, 'android', false)).toEqual({ appId: 'com.example.fixture', scheme: 'fixture', slug: 'fixture' });
+    const dev = { ...cfg, native: { ready: 'x', app: ({ release }: { release: boolean }) => (release ? {} : { appId: 'com.example.fixture.dev' }) } };
+    expect((await nativeApp(dev, 'ios', false)).appId).toBe('com.example.fixture.dev');
+    expect((await nativeApp(dev, 'ios', true)).appId).toBe('com.example.fixture.ios');
   });
 });
 
