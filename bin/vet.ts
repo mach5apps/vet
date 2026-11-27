@@ -5,7 +5,8 @@ import { basename, join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { close, open, run } from '../src/browser';
-import { loadConfig, type Loaded } from '../src/config';
+import { loadConfig, shipsWeb, type Loaded } from '../src/config';
+import { init } from '../src/init';
 import { defaultBase } from '../src/git';
 import { flowFiles, planFromGit, testFiles, type Plan } from '../src/plan';
 import { command, line, report, runAll, type Job, type Result } from '../src/run';
@@ -20,6 +21,10 @@ import { describeConflicts, findConflicts } from '../src/conflicts';
 
 const HELP = `vet: check what a change touches, prove it on the real UI, gate before merge.
 
+  vet init [--web | --no-web] [--no-preview]
+                                set the app up for vet, and say where it ships: iOS and Android
+                                (--no-web, the default) or the web too (--web). --no-preview runs
+                                no browser: screens and flows only on a device
   vet affected [--base <ref>]   lint, types, and the tests, screens and flows the change reaches
   vet plan [--base <ref>]       say what 'affected' would run, and why, without running it
   vet screen <name>... | --all  open screens, screenshot them, check layout and accessibility
@@ -36,7 +41,7 @@ const HELP = `vet: check what a change touches, prove it on the real UI, gate be
   vet server [start|stop]       the warm web dev server vet reuses between runs
   vet note "<what happened>"    log tooling friction to .vet/notes.md
 
-Options: --json (machine output), --app <dir>, --base <ref> (default origin/main), -j <n>.
+Options: --dry-run (init: say what would change), --json (machine output), --app <dir>, --base <ref> (default origin/main), -j <n>.
 device:  --record (write screenshot baselines), --release (a release build: no dev server),
          --device <id> (an adb serial or simulator UDID, when more than one is up),
          --no-boot (Android: don't boot an AVD when no device is up).
@@ -60,6 +65,11 @@ const { values: opts, positionals } = parseArgs({
     release: { type: 'boolean' },
     device: { type: 'string' },
     'no-boot': { type: 'boolean' },
+    web: { type: 'boolean' },
+    'no-web': { type: 'boolean' },
+    preview: { type: 'boolean' },
+    'no-preview': { type: 'boolean' },
+    'dry-run': { type: 'boolean' },
     j: { type: 'string', short: 'j' },
     help: { type: 'boolean', short: 'h' },
   },
@@ -87,6 +97,11 @@ function testJob(cfg: Loaded, files: string[]): Job[] {
 
 async function browserJobs(cfg: Loaded, screens: string[], flows: string[], fresh = false): Promise<Job[]> {
   if (screens.length + flows.length === 0) return [];
+  if (!cfg.preview) {
+    // No browser for this app: say what didn't run here, and where it does.
+    const what = [screens.length && `${screens.length} screen(s)`, flows.length && `${flows.length} flow(s)`].filter(Boolean).join(' and ');
+    return [{ name: 'screens and flows', run: async () => ({ ok: true, findings: [], skipped: `${what}: no web preview (preview: false); run them with vet device ios|android` }) }];
+  }
   const { url, warm } = await ensureServer(cfg, say, { fresh });
   if (!warm) say('web server up');
   const all = flowFiles(cfg);
@@ -153,6 +168,18 @@ async function main(): Promise<number> {
     console.log(HELP);
     return 0;
   }
+  if (verb === 'init') {
+    const pick = (yes?: boolean, no?: boolean) => (yes ? true : no ? false : undefined);
+    if (opts.web && opts['no-web']) throw new Error('Pick one: --web or --no-web.');
+    const r = init(join(process.cwd(), opts.app ?? '.'), { web: pick(opts.web, opts['no-web']), preview: pick(opts.preview, opts['no-preview']) }, !!opts['dry-run']);
+    if (opts.json) console.log(JSON.stringify(r, null, 2));
+    else {
+      for (const c of r.changes) console.log(`  ${opts['dry-run'] ? 'would have ' : ''}${c}`);
+      if (r.changes.length === 0) console.log('  nothing to change');
+      console.log(`\nplatforms: ${r.platforms.join(', ')}${r.preview ? '' : ' (no web preview)'}\n${r.notes.join('\n')}`);
+    }
+    return 0;
+  }
   const cfg = await loadConfig(process.cwd(), opts.app);
   switch (verb) {
     case 'plan': {
@@ -214,6 +241,7 @@ async function main(): Promise<number> {
       }
     }
     case 'drive': {
+      if (!cfg.preview) throw new Error('vet drive runs in the web preview, which this app turned off (preview: false). On a device: vet device ios|android <flow>.');
       const { url } = await ensureServer(cfg, say);
       const s = await open(cfg, url);
       const steps = args.map(parseStep);
@@ -231,7 +259,7 @@ async function main(): Promise<number> {
         }
       }
       await run(cfg, s, { kind: 'shot', name: 'drive' });
-      const findings = await checkScreen(s.page, s.errors);
+      const findings = await checkScreen(s.page, s.errors, shipsWeb(cfg));
       const result: Result = {
         name: 'drive', ok: !failed, ms: Date.now() - started, findings,
         failing: findings.filter((f) => f.level === 'error' && !(cfg.allow ?? []).includes(f.rule)).length,
@@ -267,6 +295,7 @@ async function main(): Promise<number> {
         '',
         `Changed: ${info.changed.length} file(s). Checked what they reach:`,
         '',
+        ...(shots.length && !shipsWeb(cfg) ? ["Screens and flows ran in vet's web preview of the phone app (it ships on iOS and Android); native-only UI needs `vet device`.", ''] : []),
         '| Check | Result | Time | Why it ran |',
         '| --- | --- | --- | --- |',
         ...results.map((r) => `| ${r.name} | ${r.ok ? (r.flaky ? `pass (**flaky**: ${r.flaky.replace(/\|/g, '/')})` : 'pass') : `**fail** (${r.failing})`} | ${(r.ms / 1000).toFixed(1)} s | ${info.reasons[r.name] ?? (r.name === 'typecheck' ? 'source changed' : '')} |`),
