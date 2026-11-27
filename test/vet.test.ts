@@ -105,6 +105,10 @@ describe('maestro', () => {
     expect(dev['launch.yaml']).toContain('- clearState');
     expect(dev['launch.yaml']).toContain('openLink: "exp+x://expo-development-client/?url=http%3A%2F%2Flocalhost%3A8082&disableOnboarding=1&__expo_disable_fab=1&__expo_disable_auto_launch=1"');
     expect(dev['launch.yaml']).toContain('id: "home"');
+    // Android 17: clearState revokes local network, and the dev launcher would ask over the app.
+    expect(dev['launch.yaml']).toContain('      platform: Android\n    commands:\n      - setPermissions:\n          permissions:\n            android.permission.ACCESS_LOCAL_NETWORK: allow');
+    expect(dev['launch.yaml'].indexOf('setPermissions')).toBeGreaterThan(dev['launch.yaml'].indexOf('clearState'));
+    expect(dev['launch.yaml'].indexOf('setPermissions')).toBeLessThan(dev['launch.yaml'].indexOf('openLink'));
     expect(dev['relaunch.yaml']).not.toContain('clearState');
     expect(dev['relaunch.yaml']).toContain('exp+x://');
     const release = supportFlows(t);
@@ -677,6 +681,8 @@ exit 0
     expect(results.map((r) => [r.name, r.ok, r.output])).toEqual([['device android a', true, undefined]]);
     const a = calls('agemu.log');
     expect(a).toContain('clear-data -d android:Pixel_E2E com.example.fake');
+    // Android 17's local-network permission, revoked by the clear, is granted back before launch.
+    expect(calls('adb.log')).toContain('-s emulator-5554 shell pm grant com.example.fake android.permission.ACCESS_LOCAL_NETWORK');
     expect(a).toContain('launch -d android:Pixel_E2E com.example.fake --wait-id home');
     expect(a).toContain('tap -d android:Pixel_E2E --id home');
     expect(a).toContain('tap -d android:Pixel_E2E --contains Hello');

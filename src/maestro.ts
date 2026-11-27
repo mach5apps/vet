@@ -17,6 +17,7 @@
 import { existsSync } from 'node:fs';
 import { join, relative } from 'node:path';
 
+import { LOCAL_NETWORK } from './android';
 import { parseStep, type Target } from './steps';
 
 export type Platform = 'ios' | 'android';
@@ -131,6 +132,11 @@ export function supportFlows(t: MaestroTarget): Record<string, string> {
       '      platform: iOS',
       '    commands:',
       '      - clearKeychain',
+      // clearState revokes Android 17's local-network permission, and without it the dev launcher
+      // asks in a dialog over the app (see LOCAL_NETWORK in android.ts). Needs Maestro 2.1+.
+      ...(t.devServer
+        ? ['- runFlow:', '    when:', '      platform: Android', '    commands:', '      - setPermissions:', '          permissions:', `            ${LOCAL_NETWORK}: allow`]
+        : []),
       ...start(t),
       '',
     ].join('\n'),

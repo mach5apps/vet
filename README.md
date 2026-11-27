@@ -275,6 +275,12 @@ also skips the dev menu's intro sheet. Launching first and linking second races 
 which then drops the link, so the link is the launch. It waits for `native.ready` and retries a
 launch that hangs. `reload` stops the app and starts it the same way without clearing it.
 
+On Android 17 (SDK 37, the image agemu makes), a debug build can't reach Metro without
+`ACCESS_LOCAL_NETWORK`, and the dev launcher asks for it in a dialog over the app. Clearing the
+app's data revokes it, so after each clear both drivers grant it again before the link: Maestro
+with `setPermissions` (Maestro 2.1 or later), agemu with `adb shell pm grant`. Older Android has
+no such permission and ignores the grant.
+
 ```ts
 native: {
   ready: 'streak-card',                       // a test id on screen once the app has started

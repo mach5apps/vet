@@ -16,7 +16,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync,
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 
-import { adb, adbServer, bootAvd, completeEnv, devices, findAdb } from './android';
+import { adb, adbServer, bootAvd, completeEnv, devices, findAdb, grantLocalNetwork } from './android';
 import type { Loaded, NativeApp } from './config';
 import { type BuildTarget, checkFingerprint, logcatHint } from './fingerprint';
 import { agemuDevice, caller, findAgemu, runFlowsWithAgemu } from './agemu';
@@ -370,7 +370,14 @@ async function agemuRun(cfg: Loaded, o: DeviceOptions, t: BuildTarget & { app: N
     o.log(`agemu: ${names.length} flow(s) on ${o.platform} ${id} (${o.release ? 'release build' : `dev build from ${devServer}`})`);
     const baselines = resolve(cfg.appDir, native.baselines ?? join(cfg.flows ?? 'flows', 'baselines'));
     return await runFlowsWithAgemu(
-      { call: caller(bin, id), platform: o.platform, ...t.app, devServer, ready: native.ready, vetUrl, outDir: join(root, 'out'), baselines: { dir: baselines, record: !!o.record }, timeoutMs: Number(process.env.VET_AGEMU_WAIT_MS) || undefined },
+      {
+        call: caller(bin, id),
+        platform: o.platform,
+        ...t.app,
+        devServer,
+        ready: native.ready,
+        vetUrl,
+        afterClear: o.platform === 'android' ? () => void grantLocalNetwork(t.adb!, t.device, t.app.appId) : undefined, outDir: join(root, 'out'), baselines: { dir: baselines, record: !!o.record }, timeoutMs: Number(process.env.VET_AGEMU_WAIT_MS) || undefined },
       Object.fromEntries(names.map((n) => [n, all[n]])),
       o.log,
     );

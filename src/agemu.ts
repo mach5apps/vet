@@ -111,6 +111,8 @@ export interface Run {
   ready?: string;
   /** vet's answer server, for `expect`. */
   vetUrl: string;
+  /** Runs after the app's data is cleared and before it starts: gives back what clearing revoked (see grantLocalNetwork). */
+  afterClear?: () => void | Promise<void>;
   outDir: string;
   baselines: { dir: string; record: boolean };
   /** Waits for a condition: tests make it instant. */
@@ -168,6 +170,7 @@ async function start(r: Run, clean: boolean) {
   if (clean) {
     await r.call(['terminate', r.appId]);
     await must(r, ['clear-data', r.appId], 'clear the app');
+    await r.afterClear?.();
   } else await r.call(['terminate', r.appId]);
   const wait = r.ready ? ['--wait-id', r.ready, '--wait-timeout-ms', '60000'] : [];
   // A dev build starts from its dev-client link (clearing data also wipes its remembered server).
