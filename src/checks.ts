@@ -49,6 +49,18 @@ export async function checkScreen(page: Page, errors: string[]): Promise<Finding
     if (document.scrollingElement && document.scrollingElement.scrollWidth > W + 1) {
       out.push({ rule: 'page-scrolls-sideways', message: `The page is ${document.scrollingElement.scrollWidth}px wide on a ${W}px screen`, where: 'page' });
     }
+    // A row that scrolls sideways (a shelf, a carousel) puts its later items past the edge on
+    // purpose: they're one swipe away, not cut off. Its own box must still be on the screen.
+    const inShelf = (el: Element) => {
+      for (let a = el.parentElement; a; a = a.parentElement) {
+        const ox = getComputedStyle(a).overflowX;
+        if ((ox === 'auto' || ox === 'scroll') && a.scrollWidth > a.clientWidth + 1) {
+          const box = a.getBoundingClientRect();
+          return box.left >= -1 && box.right <= W + 1;
+        }
+      }
+      return false;
+    };
     for (const el of Array.from(document.querySelectorAll('div, span'))) {
       const h = el as HTMLElement;
       if (!h.innerText || h.children.length > 0) continue;
@@ -59,7 +71,7 @@ export async function checkScreen(page: Page, errors: string[]): Promise<Finding
       if (!clamps && (h.scrollWidth > h.clientWidth + 1 || h.scrollHeight > h.clientHeight + 2) && cs.overflow !== 'visible') {
         out.push({ rule: 'text-clipped', message: `"${h.innerText.slice(0, 40)}" does not fit its box`, where: name(h) });
       }
-      if (r.right > W + 1 || r.left < -1) out.push({ rule: 'off-screen', message: `"${h.innerText.slice(0, 40)}" runs off the screen`, where: name(h) });
+      if ((r.right > W + 1 || r.left < -1) && !inShelf(h)) out.push({ rule: 'off-screen', message: `"${h.innerText.slice(0, 40)}" runs off the screen`, where: name(h) });
     }
     for (const el of Array.from(document.querySelectorAll('[role=button],[role=tab],[role=radio],[role=switch],button,a[href]'))) {
       const r = el.getBoundingClientRect();
