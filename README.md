@@ -57,7 +57,7 @@ use `bun run vet <verb>`.
 | `vet device build ios\|android` | Build and install the dev build, and record its native fingerprint |
 | `vet test [<file>...]` | Unit and property tests |
 | `vet proof` | `affected`, then `.vet/proof/proof.md` and screenshots for the PR |
-| `vet gate` | Everything, from cold (fresh web server, no `.vet/*tsbuildinfo`); run before a PR is ready |
+| `vet gate` | Everything, from cold (fresh web server or a fresh `web.build`, no `.vet/*tsbuildinfo`); run before a PR is ready |
 | `vet server [stop]` | The warm web server vet reuses (`stop` stops the device server too, after closing the app on the device) |
 | `vet note "<text>"` | Log tooling friction to `.vet/notes.md` |
 
@@ -73,6 +73,37 @@ memory, since each loads the whole app (`-j <n>` overrides). A screen or flow th
 more, alone, after the rest. If it passes then, it passes as **flaky**: a `~` line, a count after
 PASS, `flaky` in `--json`, "pass (flaky)" in the proof. Fix flaky ones: load or a race in the flow
 or the app made it fail. One that fails twice fails.
+
+## The prebuilt web bundle
+
+With `web.build` in the config, `gate` and `proof` export the app once and check the static
+files instead of the dev server (`affected`, `screen` and `flows` take `--built` to do the same):
+
+```ts
+web: {
+  command: ['bunx', 'expo', 'start', '--web', '--port', '{port}'],
+  port: 8081,
+  build: { command: ['bunx', 'expo', 'export', '--platform', 'web', '--output-dir', '.vet/web-build'], dir: '.vet/web-build', env: { EXPO_PUBLIC_VET: '1' } },
+},
+```
+
+`command` runs from the app with `web.env` and then `build.env`, into a `dir` vet empties first;
+vet serves `dir` itself on a free port, answering every route that names no file with
+`index.html`. The build is a result of its own (`web build`); when it fails, no screen or flow
+runs. A production bundle needs no Metro to start and loads faster in every browser job:
+Driftlight's gate went from 64-67 s to 49 s, flows and screens about 22% faster (a 4-core
+container, Metro's cache warm; a cold cache adds about 20 s to the export).
+
+What changes: React's development warnings don't exist in a production build, so vet's
+console-error check no longer sees them; `affected` still runs on the dev server and does. The
+app's test hooks must be on in this build too, keyed on a variable from `build.env` rather than on
+`NODE_ENV` alone (Driftlight's: `src/state/store.ts`):
+
+```ts
+if (process.env.NODE_ENV !== 'production' || process.env.EXPO_PUBLIC_VET === '1') window.__vet = { ... };
+```
+
+Never ship that variable in a store build: `EXPO_PUBLIC_*` values are inlined into the bundle.
 
 ## Steps
 

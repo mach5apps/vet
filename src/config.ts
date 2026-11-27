@@ -23,7 +23,18 @@ export interface VetConfig {
   /** A linter. `affected` runs it on the changed source files only (appended); `gate` runs it with `all`. */
   lint?: { command: string[]; all?: string[] };
   tests?: { files: string[]; command: string[] };
-  web: { command: string[]; port: number; env?: Record<string, string>; ready?: string };
+  web: {
+    command: string[];
+    port: number;
+    env?: Record<string, string>;
+    ready?: string;
+    /**
+     * The app exported as static files, for `gate` and `proof` (and `--built`): `command` runs from
+     * the app with `env` (over `web.env`) and writes `dir`, served with index.html for every route.
+     * The app's test hooks (`window.__vet`) must be on in that build: key them on a variable in `env`.
+     */
+    build?: { command: string[]; dir: string; env?: Record<string, string> };
+  };
   viewport?: { width: number; height: number };
   screens: Record<string, Screen>;
   /** Directory of *.flow files, relative to the app. */

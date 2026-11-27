@@ -577,3 +577,48 @@ describe('running jobs', async () => {
     expect(jobs()).toBeGreaterThanOrEqual(1);
   });
 });
+
+describe('the prebuilt web bundle', async () => {
+  const { buildWeb, serveBuilt } = await import('../src/built');
+  const app = mkdtempSync(join(tmpdir(), 'vet-built-'));
+  afterAll(() => rmSync(app, { recursive: true, force: true }));
+  const cfg = (command: string[]) =>
+    ({ appDir: app, web: { command: [], port: 0, env: { FROM_WEB: 'w' }, build: { command, dir: 'out', env: { FROM_BUILD: 'b' } } } }) as unknown as Parameters<typeof buildWeb>[0];
+  const script = (body: string) => ['bash', '-c', body];
+
+  test('builds from the app into a fresh dir, with web.env under build.env', async () => {
+    mkdirSync(join(app, 'out'), { recursive: true });
+    writeFileSync(join(app, 'out', 'stale.js'), 'old');
+    const r = await buildWeb(cfg(script('mkdir -p out && echo "$FROM_WEB$FROM_BUILD" > out/index.html')));
+    expect(r.ok).toBe(true);
+    expect(r.name).toBe('web build');
+    expect(readFileSync(join(app, 'out', 'index.html'), 'utf8').trim()).toBe('wb');
+    expect(existsSync(join(app, 'out', 'stale.js'))).toBe(false);
+  });
+
+  test('a failing build fails with its output; one that writes no index.html says so', async () => {
+    const bad = await buildWeb(cfg(script('echo broken bundle >&2; exit 3')));
+    expect(bad.ok).toBe(false);
+    expect(bad.output).toContain('broken bundle');
+    const empty = await buildWeb(cfg(script('true')));
+    expect(empty.ok).toBe(false);
+    expect(empty.output).toContain('index.html');
+  });
+
+  test('serves files, index.html for every other route, and nothing outside its dir', async () => {
+    mkdirSync(join(app, 'site', '_expo'), { recursive: true });
+    writeFileSync(join(app, 'site', 'index.html'), '<p>app</p>');
+    writeFileSync(join(app, 'site', '_expo', 'entry.js'), 'js');
+    writeFileSync(join(app, 'secret.txt'), 'no');
+    const s = serveBuilt(join(app, 'site'));
+    try {
+      expect(await (await fetch(`${s.url}/_expo/entry.js`)).text()).toBe('js');
+      const route = await fetch(`${s.url}/settings`);
+      expect(await route.text()).toBe('<p>app</p>');
+      expect(route.headers.get('content-type')).toContain('text/html');
+      expect(await (await fetch(`${s.url}/..%2fsecret.txt`)).text()).toBe('<p>app</p>');
+    } finally {
+      s.stop();
+    }
+  });
+});
