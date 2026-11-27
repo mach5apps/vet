@@ -1,7 +1,7 @@
 // A screen job: open its route in a fresh app, run its setup steps, screenshot it, check it.
 import { checkScreen } from './checks';
 import { close as closeBrowser, open, run } from './browser';
-import type { Loaded, Screen } from './config';
+import { type Loaded, type Screen, shipsWeb } from './config';
 import type { Job } from './run';
 import { parseFlow, parseStep, type Step } from './steps';
 
@@ -13,7 +13,7 @@ export function screenJob(cfg: Loaded, url: string, name: string, screen: Screen
       try {
         const steps: Step[] = [{ kind: 'open', route: screen.route }, ...(screen.steps ?? []).map(parseStep), { kind: 'wait', ms: 300 }, { kind: 'shot', name }];
         for (const step of steps) await run(cfg, s, step);
-        const findings = await checkScreen(s.page, s.errors);
+        const findings = await checkScreen(s.page, s.errors, shipsWeb(cfg));
         return { ok: true, findings, shots: s.shots };
       } finally {
         await s.context.close();

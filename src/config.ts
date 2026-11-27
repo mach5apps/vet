@@ -12,7 +12,22 @@ export interface Screen {
   steps?: string[];
 }
 
+/** A platform the app ships on. */
+export type Target = 'ios' | 'android' | 'web';
+
 export interface VetConfig {
+  /**
+   * Where the app ships. Default ['ios', 'android']: a phone app, whose web build is only vet's
+   * preview of it. With 'web', the app ships on the web too, and the checks only a browser can
+   * fail count against it. `vet init --web` or `--no-web` sets this.
+   */
+  platforms?: Target[];
+  /**
+   * vet's web preview: screens and flows run in a browser on the web build, in seconds. Default
+   * true. false runs no browser at all (`vet init --no-preview`): affected, proof and gate check
+   * types, lint and tests, and screens and flows run only on a device (`vet device`).
+   */
+  preview?: boolean;
   /** Directories holding the app's source, relative to the app. Imports outside them are ignored. */
   sources: string[];
   /** Import prefixes and the directory each maps to, relative to the app, e.g. {"@/": "src/"}. */
@@ -23,7 +38,8 @@ export interface VetConfig {
   /** A linter. `affected` runs it on the changed source files only (appended); `gate` runs it with `all`. */
   lint?: { command: string[]; all?: string[] };
   tests?: { files: string[]; command: string[] };
-  web: { command: string[]; port: number; env?: Record<string, string>; ready?: string };
+  /** The web dev server vet's preview runs on. Needed unless `preview` is false. */
+  web?: { command: string[]; port: number; env?: Record<string, string>; ready?: string };
   viewport?: { width: number; height: number };
   screens: Record<string, Screen>;
   /** Directory of *.flow files, relative to the app. */
@@ -83,6 +99,8 @@ export interface Native {
 }
 
 export interface Loaded extends VetConfig {
+  platforms: Target[];
+  preview: boolean;
   /** Absolute path of the app (the directory holding vet.config.ts). */
   appDir: string;
   /** Absolute path of the git repository. */
@@ -90,6 +108,9 @@ export interface Loaded extends VetConfig {
   /** Where vet keeps its state: screenshots, logs, the last report. */
   stateDir: string;
 }
+
+/** Whether the app ships on the web (not only previews on it). */
+export const shipsWeb = (cfg: Pick<Loaded, 'platforms'>) => cfg.platforms.includes('web');
 
 export const defineConfig = (c: VetConfig) => c;
 
@@ -102,12 +123,15 @@ export async function loadConfig(from = process.cwd(), app?: string): Promise<Lo
   }
   const mod = await import(join(dir, 'vet.config.ts'));
   const config = (mod.default ?? mod) as VetConfig;
+  if (config.preview !== false && !config.web) throw new Error(`${join(dir, 'vet.config.ts')} has no web server for the preview: add one (web: { command, port }), or set preview: false.`);
   let repo = dir;
   while (!existsSync(join(repo, '.git')) && dirname(repo) !== repo) repo = dirname(repo);
   return {
     viewport: { width: 390, height: 844 },
     global: ['package.json', 'app.json', 'vet.config.ts', 'tsconfig.json', 'metro.config.js', 'bun.lock'],
     ...config,
+    platforms: config.platforms ?? ['ios', 'android'],
+    preview: config.preview ?? true,
     appDir: dir,
     repoDir: repo,
     stateDir: join(dir, '.vet'),

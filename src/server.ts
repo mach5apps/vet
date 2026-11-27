@@ -28,9 +28,11 @@ export interface ServerSpec {
 
 const envPort = (v: string) => Number(process.env[v]) || undefined;
 
-export const webSpec = (cfg: Loaded): ServerSpec => ({
-  name: 'server', label: 'web server', command: cfg.web.command, port: envPort('VET_PORT') ?? cfg.web.port, portEnv: 'VET_PORT', env: cfg.web.env, ready: cfg.web.ready ?? '/',
-});
+export const webSpec = (cfg: Loaded): ServerSpec => {
+  if (!cfg.web || !cfg.preview) throw new Error('This app has no web preview (vet.config.ts preview: false): run screens and flows on a device, vet device ios|android.');
+  const web = cfg.web;
+  return { name: 'server', label: 'web server', command: web.command, port: envPort('VET_PORT') ?? web.port, portEnv: 'VET_PORT', env: web.env, ready: web.ready ?? '/' };
+};
 
 /** Metro for a dev build on a device, on its own port so it can run beside the web server. */
 export const deviceSpec = (cfg: Loaded, env: Record<string, string> = {}): ServerSpec => {
