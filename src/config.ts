@@ -63,6 +63,23 @@ export interface Native {
   baselines?: string;
   /** Similarity a screenshot must reach against its baseline, in percent. Default 97. */
   threshold?: number;
+  /**
+   * Android: the AVD vet boots when no device is up (VET_AVD overrides it; else the first AVD).
+   * Name the one the screenshot baselines were recorded on: they depend on the device.
+   */
+  android?: { avd?: string };
+  /**
+   * `vet device build <platform>`: the command that builds and installs the dev build, from the app.
+   * Default `bunx expo run:<platform> --no-bundler`. vet records the tree's native fingerprint after it.
+   */
+  build?: { android?: string[]; ios?: string[]; env?: Record<string, string> };
+  /**
+   * Check, before any flow, that the dev build on the device was built from this tree's native code
+   * (@expo/fingerprint). Default true; false skips it.
+   */
+  fingerprint?: boolean;
+  /** Minutes Maestro may print nothing before vet stops it and says which flow it was on. Default 5. */
+  idleMinutes?: number;
 }
 
 export interface Loaded extends VetConfig {

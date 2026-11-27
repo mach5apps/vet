@@ -1,14 +1,14 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 import { loadConfig } from '../src/config';
 import { findConflicts } from '../src/conflicts';
-import { planFor } from '../src/plan';
+import { planFor, planFromGit } from '../src/plan';
 import { parseFlow, parseStep } from '../src/steps';
 import { maestroFlow, supportFlows, vetLink } from '../src/maestro';
-import { answerServer, handWritten, nativeApp, readJunit } from '../src/device';
+import { answerServer, deviceRun, DeviceSetupError, handWritten, nativeApp, readJunit, stalledResults } from '../src/device';
 
 describe('steps', () => {
   test('parse', () => {
@@ -36,9 +36,33 @@ describe('maestro', () => {
     expect(y.startsWith('appId: com.x.dev\nname: "reset"\n---\n- runFlow: _vet/launch.yaml\n')).toBe(true);
     expect(y).toContain('openLink: "x://settings"');
     expect(y).toContain('id: "reset"');
-    expect(y).toContain('text: ".*Reset progress\\\\?.*"');
-    expect(y).toMatch(/id: "status"\n {4}text: "\.\*Feeding\.\*"/);
+    expect(y).toContain('text: "(?s).*Reset progress\\\\?.*"');
     expect(y).toContain('- eraseText\n- inputText: "90"');
+  });
+
+  test('see <id> "text" passes when the text is on the element or on one of its children', () => {
+    const y = maestroFlow('f', ['see place-visit-0 "Ask for it spicy."'], t);
+    // The element's own text first; when it isn't there, a child's.
+    expect(y).toContain(
+      [
+        '- retry:',
+        '    maxRetries: 2',
+        '    commands:',
+        '      - runFlow:',
+        '          when:',
+        '            notVisible:',
+        '              id: "place-visit-0"',
+        '              text: "(?s).*Ask for it spicy\\\\..*"',
+        '          commands:',
+        '            - assertVisible:',
+        '                id: "place-visit-0"',
+        '                containsDescendants:',
+        '                  - text: "(?s).*Ask for it spicy\\\\..*"',
+      ].join('\n'),
+    );
+    // Without text, or by text alone, it is one assertion as before.
+    expect(maestroFlow('f', ['see place-visit-0'], t)).toContain('- assertVisible:\n    id: "place-visit-0"\n');
+    expect(maestroFlow('f', ['see "Saved"'], t)).toContain('- assertVisible:\n    text: "(?s).*Saved.*"\n');
   });
 
   test('tap and type scroll their target into view first, as Playwright does', () => {
@@ -156,12 +180,117 @@ describe('device', () => {
   });
 });
 
+describe('device runs against a fake adb and Maestro', () => {
+  const made: string[] = [];
+  const saved = { ...process.env };
+  afterAll(() => {
+    for (const d of made) rmSync(d, { recursive: true, force: true });
+    process.env = saved;
+  });
+  /**
+   * An app with one flow, and fakes on PATH: `adb` logs each call (and hangs with FAKE_ADB_HANG),
+   * `maestro` prints FAKE_MAESTRO_OUT, sleeps FAKE_MAESTRO_SLEEP seconds and fails, `java` is 17.
+   */
+  const rig = async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vet-device-'));
+    made.push(dir);
+    const bin = join(dir, 'bin');
+    const files: Record<string, string> = {
+      'vet.config.ts': "export default { sources: ['src'], web: { command: ['true'], port: 0 }, screens: {}, flows: 'flows', native: { ready: 'home', fingerprint: false, reverse: [54321] } };\n",
+      'app.json': '{"expo":{"slug":"fake","scheme":"fake","android":{"package":"com.example.fake"}}}\n',
+      'flows/a.flow': 'open /\nsee home\n',
+      'flows/b.flow': 'open /\nsee home\n',
+      'bin/adb': `#!/bin/sh
+echo "$*" >> "${dir}/adb.log"
+if [ -n "$FAKE_ADB_HANG" ] && [ "$1" != "nodaemon" ]; then sleep 30; fi
+case "$*" in
+  devices) printf 'List of devices attached\\nemulator-5554\\tdevice\\n' ;;
+  *getprop*) echo 1 ;;
+esac
+exit 0
+`,
+      'bin/maestro': `#!/bin/sh
+printf '%b' "$FAKE_MAESTRO_OUT"
+sleep "\${FAKE_MAESTRO_SLEEP:-0}"
+exit 1
+`,
+      'bin/java': '#!/bin/sh\necho \'openjdk version "17.0.2"\' >&2\n',
+    };
+    for (const [f, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, f)), { recursive: true });
+      writeFileSync(join(dir, f), text, { mode: 0o755 });
+    }
+    process.env.PATH = `${bin}:${saved.PATH}`;
+    process.env.JAVA_HOME = '';
+    const cfg = await loadConfig(dir);
+    const log: string[] = [];
+    const run = () => deviceRun(cfg, { platform: 'android', flows: [], release: true, log: (x) => log.push(x) });
+    const adbCalls = () => (existsSync(join(dir, 'adb.log')) ? readFileSync(join(dir, 'adb.log'), 'utf8') : '');
+    return { run, adbCalls, log };
+  };
+
+  test('after a failing run the app is closed and every forward removed', async () => {
+    const { run, adbCalls } = await rig();
+    delete process.env.FAKE_ADB_HANG;
+    process.env.FAKE_MAESTRO_OUT = '[Failed] a (1s)\n';
+    process.env.FAKE_MAESTRO_SLEEP = '0';
+    const results = await run();
+    expect(results.every((r) => r.ok)).toBe(false);
+    const calls = adbCalls();
+    const forwards = [...calls.matchAll(/-s emulator-5554 reverse tcp:(\d+) tcp:\1/g)].map((m) => m[1]);
+    expect(forwards).toContain('54321');
+    expect(forwards.length).toBe(2);
+    for (const p of forwards) expect(calls).toContain(`-s emulator-5554 reverse --remove tcp:${p}`);
+    expect(calls).toContain('-s emulator-5554 shell am force-stop com.example.fake');
+    // The teardown comes last.
+    expect(calls.trim().split('\n').pop()).toContain('reverse --remove');
+  }, 20_000);
+
+  test('a hung adb fails the run within its time limit, saying what to do', async () => {
+    const { run } = await rig();
+    process.env.FAKE_ADB_HANG = '1';
+    process.env.VET_ADB_TIMEOUT_MS = '500';
+    const t = Date.now();
+    const err = await run().then(() => undefined, (e: Error) => e);
+    delete process.env.FAKE_ADB_HANG;
+    delete process.env.VET_ADB_TIMEOUT_MS;
+    expect(err).toBeInstanceOf(DeviceSetupError);
+    expect(err?.message).toContain("adb didn't answer");
+    expect(err?.message).toContain('adb kill-server');
+    expect(Date.now() - t).toBeLessThan(10_000);
+  }, 20_000);
+
+  test('Maestro gone quiet is stopped, naming the flow it was on, and the device is still torn down', async () => {
+    const { run, adbCalls } = await rig();
+    delete process.env.FAKE_ADB_HANG;
+    process.env.FAKE_MAESTRO_OUT = '[Passed] a (3s)\n';
+    process.env.FAKE_MAESTRO_SLEEP = '30';
+    process.env.VET_MAESTRO_IDLE_MS = '1000';
+    const t = Date.now();
+    const results = await run();
+    delete process.env.VET_MAESTRO_IDLE_MS;
+    expect(Date.now() - t).toBeLessThan(10_000);
+    expect(results.map((r) => [r.name, r.ok])).toEqual([['device android a', true], ['device android b', false]]);
+    expect(results[1].output).toContain('printed nothing for 1 s on flow b');
+    expect(adbCalls()).toContain('shell am force-stop com.example.fake');
+  }, 20_000);
+});
+
+describe('stalled runs', () => {
+  test('the flows Maestro finished keep their results; the one it was on fails; the rest are named', () => {
+    const r = stalledResults('ios', ['a', 'b', 'c', 'd'], '[Passed] a (2s)\n[Failed] b (9s) (Element not found)\n', 300_000, '/x/maestro.log');
+    expect(r.map((x) => [x.name, x.ok])).toEqual([['device ios a', true], ['device ios b', false], ['device ios c', false]]);
+    expect(r[2].output).toContain('printed nothing for 5 min on flow c');
+    expect(r[2].output).toContain('Not run: d.');
+  });
+});
+
 describe('plan (on a fixture app)', async () => {
   const cfg = await loadConfig(resolve(import.meta.dir, 'fixture'));
   const at = (f: string) => resolve(cfg.appDir, f);
 
-  test('a screen file reaches its screens and the flows that cover them, not the rest', () => {
-    const p = planFor(cfg, [at('src/app/settings.tsx')]);
+  test('a screen file reaches its screens and the flows that cover them, not the rest', async () => {
+    const p = await planFor(cfg, [at('src/app/settings.tsx')]);
     expect(p.screens.sort()).toEqual(['settings', 'settings-pro']);
     expect(p.flows).toContain('settings-reset');
     expect(p.flows).not.toContain('buy-asks-first');
@@ -169,46 +298,148 @@ describe('plan (on a fixture app)', async () => {
     expect(p.typecheck).toBe(true);
   });
 
-  test('a shared rule reaches its tests and every screen that shows it', () => {
-    const p = planFor(cfg, [at('src/state/session.ts')]);
+  test('a shared rule reaches its tests and every screen that shows it', async () => {
+    const p = await planFor(cfg, [at('src/state/session.ts')]);
     expect(p.tests.map((t) => t.split('/').pop())).toEqual(['session.check.ts']);
     expect(p.screens).toEqual(['beacon']);
     expect(p.flows).toContain('first-session');
     expect(p.reasons['flow first-session']).toContain('start');
   });
 
-  test('an aliased import reaches its tests', () => {
-    const p = planFor(cfg, [at('src/state/items.ts')]);
+  test('an aliased import reaches its tests', async () => {
+    const p = await planFor(cfg, [at('src/state/items.ts')]);
     expect(p.tests.map((t) => t.split('/').pop())).toEqual(['items.check.ts']);
   });
 
-  test('a layout reaches every screen it wraps', () => {
-    const p = planFor(cfg, [at('src/app/(tabs)/_layout.tsx')]);
+  test('a layout reaches every screen it wraps', async () => {
+    const p = await planFor(cfg, [at('src/app/(tabs)/_layout.tsx')]);
     expect(p.screens.sort()).toEqual(['beacon', 'stats', 'workshop']);
   });
 
-  test('a flow with no screens header runs when a file drawing its test ids changes', () => {
-    const shop = planFor(cfg, [at('src/app/(tabs)/workshop.tsx')]);
+  test('a flow with no screens header runs when a file drawing its test ids changes', async () => {
+    const shop = await planFor(cfg, [at('src/app/(tabs)/workshop.tsx')]);
     expect(shop.flows).toContain('buy-asks-first');
     expect(shop.reasons['flow buy-asks-first']).toContain('workshop.tsx');
-    const stats = planFor(cfg, [at('src/app/(tabs)/stats.tsx')]);
+    const stats = await planFor(cfg, [at('src/app/(tabs)/stats.tsx')]);
     expect(stats.flows).not.toContain('buy-asks-first');
   });
 
-  test('a changed flow runs itself', () => {
-    const p = planFor(cfg, [at('flows/buy-asks-first.flow')]);
+  test('a changed flow runs itself', async () => {
+    const p = await planFor(cfg, [at('flows/buy-asks-first.flow')]);
     expect(p.flows).toEqual(['buy-asks-first']);
   });
 
-  test('a global file runs everything', () => {
-    const p = planFor(cfg, [at('package.json')]);
+  test('a global file runs everything', async () => {
+    const p = await planFor(cfg, [at('package.json')]);
     expect(p.everything).toBe(true);
     expect(p.screens.length).toBe(Object.keys(cfg.screens).length);
   });
 
-  test('a file outside the app runs nothing', () => {
-    const p = planFor(cfg, [at('README.md')]);
+  test('a file outside the app runs nothing', async () => {
+    const p = await planFor(cfg, [at('README.md')]);
     expect(p.typecheck || p.tests.length + p.screens.length + p.flows.length > 0).toBe(false);
+  });
+});
+
+describe('plan: files vet.config.ts imports (shared fixtures)', () => {
+  const made: string[] = [];
+  afterAll(() => {
+    for (const d of made) rmSync(d, { recursive: true, force: true });
+  });
+  const sh = (cwd: string, ...cmd: string[]) => Bun.spawnSync(cmd, { cwd, stdout: 'pipe', stderr: 'pipe' });
+  const config = (global: string[]) => `import { journal, social } from './test/fixtures';
+const lived = 'state ' + JSON.stringify({ journal });
+export default {
+  sources: ['src'],
+  global: ${JSON.stringify(global)},
+  tests: { files: ['test/**/*.test.ts'], command: ['bun', 'test'] },
+  web: { command: ['true'], port: 0 },
+  screens: {
+    journal: { route: '/', file: 'src/app/index.tsx', steps: [lived, 'see ranked-1'] },
+    friends: { route: '/friends', file: 'src/app/friends.tsx', steps: ['state ' + JSON.stringify({ social }), 'see feed-0'] },
+    settings: { route: '/settings', file: 'src/app/settings.tsx', steps: ['see settings-reset'] },
+  },
+  flows: 'flows',
+};
+`;
+  /** A repo whose config builds screen steps from test/fixtures.ts, with one commit. */
+  const app = async (global: string[] = ['package.json', 'vet.config.ts']) => {
+    const dir = mkdtempSync(join(tmpdir(), 'vet-fixtures-'));
+    made.push(dir);
+    const files: Record<string, string> = {
+      'vet.config.ts': config(global),
+      'package.json': '{}\n',
+      'test/fixtures.ts': "export const journal = { places: 3 };\nexport const social = { friends: ['priya'] };\n",
+      'test/journal.test.ts': "import { journal } from './fixtures';\nconsole.log(journal);\n",
+      'test/other.test.ts': 'console.log(1);\n',
+      'src/app/index.tsx': 'export default () => null;\n',
+      'src/app/friends.tsx': 'export default () => null;\n',
+      'src/app/settings.tsx': 'export default () => null;\n',
+      'flows/journal.flow': '# screens: journal\nopen /\nsee ranked-1\n',
+      'flows/friends.flow': '# screens: friends\nopen /friends\nsee feed-0\n',
+      'flows/settings.flow': '# screens: settings\nopen /settings\n',
+    };
+    for (const [f, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, f)), { recursive: true });
+      writeFileSync(join(dir, f), text);
+    }
+    sh(dir, 'git', 'init', '-q', '-b', 'main');
+    sh(dir, 'git', 'add', '.');
+    sh(dir, 'git', '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'app');
+    return dir;
+  };
+  /** The fixtures changed, then the config loaded, as a vet run after the change would. */
+  const change = async (dir: string, text: string) => {
+    writeFileSync(join(dir, 'test/fixtures.ts'), text);
+    return loadConfig(dir);
+  };
+
+  test('changing one fixture reaches the screens built from it, their flows, and the tests that import it', async () => {
+    const dir = await app();
+    const cfg = await change(dir, "export const journal = { places: 3 };\nexport const social = { friends: ['priya', 'sam'] };\n");
+    const p = await planFromGit(cfg, 'HEAD');
+    expect(p.everything).toBe(false);
+    expect(p.screens).toEqual(['friends']);
+    expect(p.flows).toEqual(['friends']);
+    expect(p.reasons['screen friends']).toContain('setup in vet.config.ts changed (test/fixtures.ts)');
+    // Tests are traced by file: this one imports the fixtures; the other doesn't.
+    expect(p.tests.map((t) => t.split('/').pop())).toEqual(['journal.test.ts']);
+    expect(p.unsure).toBeUndefined();
+    // The copies vet loads the old config from are gone.
+    expect(sh(dir, 'git', 'status', '--porcelain').stdout.toString().trim()).toBe('M test/fixtures.ts');
+  });
+
+  test('adding a fixture nothing uses yet reaches no screen or flow', async () => {
+    const dir = await app();
+    const cfg = await change(dir, "export const journal = { places: 3 };\nexport const social = { friends: ['priya'] };\nexport const later = 1;\n");
+    const p = await planFromGit(cfg, 'HEAD');
+    expect(p.screens).toEqual([]);
+    expect(p.flows).toEqual([]);
+  });
+
+  test('a fixture a test imports reaches that test', async () => {
+    const dir = await app();
+    const cfg = await change(dir, "export const journal = { places: 4 };\nexport const social = { friends: ['priya'] };\n");
+    const p = await planFromGit(cfg, 'HEAD');
+    expect(p.tests.map((t) => t.split('/').pop())).toEqual(['journal.test.ts']);
+    expect(p.screens).toEqual(['journal']);
+  });
+
+  test("without a base it can't tell, says so, and runs every screen", async () => {
+    const dir = await app();
+    const cfg = await change(dir, "export const journal = { places: 5 };\nexport const social = {};\n");
+    const p = await planFor(cfg, [join(dir, 'test/fixtures.ts')]);
+    expect(p.screens.sort()).toEqual(['friends', 'journal', 'settings']);
+    expect(p.unsure?.[0]).toContain("can't tell");
+    expect(p.reasons['screen settings']).toContain("can't tell");
+  });
+
+  test('a fixtures file listed in global still runs everything, and plan says it can be traced', async () => {
+    const dir = await app(['package.json', 'vet.config.ts', 'test/fixtures.ts']);
+    const cfg = await change(dir, "export const journal = { places: 3 };\nexport const social = { friends: ['priya', 'sam'] };\n");
+    const p = await planFromGit(cfg, 'HEAD');
+    expect(p.everything).toBe(true);
+    expect(p.unsure?.[0]).toContain('take it out of `global`');
   });
 });
 
