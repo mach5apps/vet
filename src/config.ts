@@ -54,6 +54,12 @@ export interface NativeApp {
 
 export interface Native {
   /**
+   * What runs the flows on the device: 'maestro' (the default), or 'agemu' (agentic-emulator: vet
+   * runs each step itself, a screen read in milliseconds; only on agemu-* simulators and emulators).
+   * `--driver` or VET_DRIVER overrides it for a run.
+   */
+  driver?: 'maestro' | 'agemu';
+  /**
    * The build to drive. Defaults to app.json's bundle id (iOS) or package (Android), scheme and slug.
    * A function gets the platform and whether it is a release build, for a dev variant's own id.
    */

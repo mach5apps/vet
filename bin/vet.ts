@@ -27,7 +27,7 @@ const HELP = `vet: check what a change touches, prove it on the real UI, gate be
   vet drive "<step>"...         drive the app step by step (see steps below), then check the screen
   vet flows [<name>...]         run user flows (flows/*.flow) on the web
   vet flows --maestro <dir>     write the flows as Maestro YAML for iOS and Android
-  vet device ios|android [<flow>...] [--record] [--release] [--device <id>] [--no-boot]
+  vet device ios|android [<flow>...] [--record] [--release] [--device <id>] [--no-boot] [--driver maestro|agemu]
                                 run the flows on a simulator or emulator with Maestro
   vet device build ios|android  build and install the dev build, and record its native fingerprint
   vet device record ios|android record the fingerprint of a dev build made from this tree some other way
@@ -41,7 +41,8 @@ Options: --json (machine output), --app <dir>, --base <ref> (default origin/main
          --built (affected, screen, flows: check the prebuilt web bundle, as gate and proof do).
 device:  --record (write screenshot baselines), --release (a release build: no dev server),
          --device <id> (an adb serial or simulator UDID, when more than one is up),
-         --no-boot (Android: don't boot an AVD when no device is up).
+         --no-boot (Android: don't boot an AVD when no device is up),
+         --driver maestro|agemu (what runs the steps; agemu: agentic-emulator, on agemu-* devices only).
 
 Steps: open <route> · tap <id|"text"> · see <id|"text"> ["text"] · gone <id> · type <id> <text>
        label <id> "text" · enabled|disabled <id> · checked|unchecked <id>
@@ -58,6 +59,7 @@ const { values: opts, positionals } = parseArgs({
     base: { type: 'string' },
     all: { type: 'boolean' },
     built: { type: 'boolean' },
+    driver: { type: 'string' },
     maestro: { type: 'string' },
     record: { type: 'boolean' },
     release: { type: 'boolean' },
@@ -178,6 +180,12 @@ async function affected(cfg: Loaded, built = false) {
   return { results, info };
 }
 
+function driverOpt(): 'maestro' | 'agemu' | undefined {
+  if (opts.driver === undefined) return undefined;
+  if (opts.driver !== 'maestro' && opts.driver !== 'agemu') throw new Error(`--driver takes maestro or agemu, not "${opts.driver}"`);
+  return opts.driver;
+}
+
 async function main(): Promise<number> {
   if (opts.help || verb === 'help') {
     console.log(HELP);
@@ -223,7 +231,7 @@ async function main(): Promise<number> {
       const platform = sub ? args[1] : args[0];
       if (platform !== 'ios' && platform !== 'android') throw new Error('vet device takes a platform: vet device [build|record] ios|android [<flow>...]');
       try {
-        const o = { platform, flows: args.slice(sub ? 2 : 1), record: opts.record, release: opts.release, device: opts.device, noBoot: opts['no-boot'], log: say, stream: !opts.json } as const;
+        const o = { platform, flows: args.slice(sub ? 2 : 1), record: opts.record, release: opts.release, device: opts.device, noBoot: opts['no-boot'], driver: driverOpt(), log: say, stream: !opts.json } as const;
         if (sub) {
           const t = await target(cfg, { ...o, flows: [] });
           if (sub === 'record') {

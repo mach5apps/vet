@@ -223,6 +223,27 @@ A run:
    blocks adb's server for about two minutes: every adb command, and the next run, hangs.
    `vet server stop` does the same for the device server's forward before stopping it.
 
+**Two drivers.** Maestro runs the steps by default. With `native.driver: 'agemu'` (or
+`--driver agemu`, or `VET_DRIVER=agemu`), vet runs each flow's steps itself through
+[agentic-emulator](https://github.com/piotr-graczyk-dev/agentic-emulator) (`agemu`), which reads
+the screen in milliseconds where Maestro takes hundreds, and needs no JVM. Everything around the
+steps stays vet's (the device found, the fingerprint, `before`, Metro, `adb reverse`, the
+teardown), and so does the step language: the same `.flow` files run on either driver. What's
+different under agemu:
+
+- It drives only devices agemu made: `agemu create --platform android --name pixel`, then
+  `agemu boot agemu-pixel` (a new Android device prepares once, 7-8 minutes), then
+  `vet device build android` onto it. agemu needs an Apple Silicon Mac for iOS, and macOS, or
+  Linux with `/dev/kvm` (WSL2 with nested virtualization), for Android. No real phones.
+- Hand-written Maestro flows (`native.maestro`) don't run; `shot` captures and records baselines
+  but doesn't compare them yet.
+- Each flow starts from `agemu clear-data` (and no keychain wipe on iOS), then the dev-client link.
+
+To measure both on one device, from the app's directory:
+`bun node_modules/@mach5apps/vet/bench/device-drivers.ts android` (or `ios`). It makes and boots
+an `agemu-vet` device if none is up, installs the dev build, times a screenshot, a screen read and
+one more step both ways, runs the same flows with each driver, and writes `.vet/device-bench.md`.
+
 **Nothing waits forever.** Every adb call has a time limit (15 s, `VET_ADB_TIMEOUT_MS`): a wedged
 adb ends the run saying so, and what to do. Maestro is stopped when it prints nothing for
 `native.idleMinutes` (default 5), and the run says which flow it was on.

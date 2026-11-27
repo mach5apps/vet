@@ -19,6 +19,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { adb, adbServer, bootAvd, completeEnv, devices, findAdb } from './android';
 import type { Loaded, NativeApp } from './config';
 import { type BuildTarget, checkFingerprint, logcatHint } from './fingerprint';
+import { agemuDevice, caller, findAgemu, runFlowsWithAgemu } from './agemu';
 import { devClientLink, maestroFiles, type MaestroTarget, type Platform } from './maestro';
 import { flowFiles } from './plan';
 import type { Result } from './run';
@@ -43,6 +44,8 @@ export interface DeviceOptions {
   stream?: boolean;
   /** Android: don't boot an AVD when no device is up; stop and say so. */
   noBoot?: boolean;
+  /** Overrides native.driver for this run. */
+  driver?: 'maestro' | 'agemu';
 }
 
 const out = (cmd: string, args: string[]) => {
@@ -304,6 +307,8 @@ export function answerServer() {
 export async function deviceRun(cfg: Loaded, o: DeviceOptions): Promise<Result[]> {
   const t = await target(cfg, o);
   const native = cfg.native!;
+  const driver = o.driver ?? (process.env.VET_DRIVER as 'maestro' | 'agemu' | undefined) ?? native.driver ?? 'maestro';
+  if (driver === 'agemu') return agemuRun(cfg, o, t);
   const maestro = findMaestro();
   const javaHome = findJavaHome();
   if (!javaHome && !/version "(1[7-9]|[2-9]\d)/.test(spawnSync('java', ['-version'], { encoding: 'utf8', timeout: 30_000 }).stderr ?? '')) {
@@ -330,6 +335,51 @@ export async function deviceRun(cfg: Loaded, o: DeviceOptions): Promise<Result[]
   }
 }
 
+/**
+ * A run with the agemu driver: the same setup and teardown as Maestro's, then vet runs each flow's
+ * steps itself through agemu (see src/agemu.ts).
+ */
+async function agemuRun(cfg: Loaded, o: DeviceOptions, t: BuildTarget & { app: NativeApp }): Promise<Result[]> {
+  const native = cfg.native!;
+  const bin = findAgemu();
+  if (!bin) throw new Setup('The agemu driver needs agentic-emulator: npm install -g agentic-emulator (or its install.sh), then agemu doctor.');
+  const avdOf = (serial: string) => adb(t.adb!, ['-s', serial, 'emu', 'avd', 'name']).out.split('\n')[0]?.trim() || undefined;
+  let id: string;
+  try {
+    id = agemuDevice(bin, o.platform, t.device, avdOf);
+  } catch (e) {
+    throw new Setup((e as Error).message);
+  }
+  if (!o.release && native.fingerprint !== false) checkFingerprint(cfg, t, o.log);
+  const started = Date.now();
+  if (native.before) {
+    o.log(`before: ${native.before.join(' ')}`);
+    const r = spawnSync(native.before[0], native.before.slice(1), { cwd: cfg.appDir, stdio: o.stream ? 'inherit' : 'pipe', encoding: 'utf8', env: { ...process.env, ...native.env, VET_PLATFORM: o.platform } });
+    if (r.status !== 0) return [{ name: 'device before', ok: false, ms: Date.now() - started, findings: [], failing: 1, output: `${native.before.join(' ')} exited ${r.status}\n${(r.stdout ?? '') + (r.stderr ?? '')}`.trim() }];
+  }
+  const answers = answerServer();
+  const reversed: number[] = [];
+  try {
+    const { devServer, vetUrl } = await prepare(cfg, o, t, answers.port, reversed);
+    const root = join(cfg.stateDir, 'device', o.platform);
+    rmSync(root, { recursive: true, force: true });
+    const all = flowFiles(cfg);
+    const names = o.flows.length ? o.flows : Object.keys(all);
+    for (const n of names) if (!all[n]) throw new Setup(`No flow "${n}". Flows: ${Object.keys(all).join(', ')}`);
+    if (!o.flows.length && native.maestro && handWritten(resolve(cfg.appDir, native.maestro)).length) o.log(`agemu: the hand-written Maestro flows in ${native.maestro} don't run under agemu (run them with --driver maestro)`);
+    o.log(`agemu: ${names.length} flow(s) on ${o.platform} ${id} (${o.release ? 'release build' : `dev build from ${devServer}`})`);
+    const baselines = resolve(cfg.appDir, native.baselines ?? join(cfg.flows ?? 'flows', 'baselines'));
+    return await runFlowsWithAgemu(
+      { call: caller(bin, id), platform: o.platform, ...t.app, devServer, ready: native.ready, vetUrl, outDir: join(root, 'out'), baselines: { dir: baselines, record: !!o.record }, timeoutMs: Number(process.env.VET_AGEMU_WAIT_MS) || undefined },
+      Object.fromEntries(names.map((n) => [n, all[n]])),
+      o.log,
+    );
+  } finally {
+    answers.stop();
+    teardown(t, reversed, o.log);
+  }
+}
+
 interface RunState {
   maestro: string;
   javaHome?: string;
@@ -340,11 +390,12 @@ interface RunState {
   started: number;
 }
 
-async function runFlows(cfg: Loaded, o: DeviceOptions, t: BuildTarget & { app: NativeApp }, s: RunState): Promise<Result[]> {
+/** The device steadied, Metro up and bundled, and the ports reversed: what both drivers need first. */
+async function prepare(cfg: Loaded, o: DeviceOptions, t: BuildTarget & { app: NativeApp }, answersPort: number, reversed: number[]): Promise<{ devServer?: string; vetUrl: string }> {
   const native = cfg.native!;
-  const { device, app } = t;
+  const { device } = t;
   // Both platforms reach it as this machine's loopback: Android through adb reverse.
-  const vetUrl = `http://127.0.0.1:${s.answers.port}`;
+  const vetUrl = `http://127.0.0.1:${answersPort}`;
   if (o.platform === 'android') {
     steadyAndroid(t.adb!, device);
     // A clean log, to read the app's crash from if the first launch fails.
@@ -361,8 +412,8 @@ async function runFlows(cfg: Loaded, o: DeviceOptions, t: BuildTarget & { app: N
   if (o.platform === 'android') {
     // The emulator reaches this machine over adb rather than its own NAT (10.0.2.2), which degrades
     // after a few hours: a big streamed dev bundle arrives broken and requests start failing.
-    for (const p of [...(port ? [port] : []), s.answers.port, ...(native.reverse ?? [])]) {
-      s.reversed.push(p);
+    for (const p of [...(port ? [port] : []), answersPort, ...(native.reverse ?? [])]) {
+      reversed.push(p);
       adb(t.adb!, ['-s', device, 'reverse', `tcp:${p}`, `tcp:${p}`]);
     }
   }
@@ -376,6 +427,13 @@ async function runFlows(cfg: Loaded, o: DeviceOptions, t: BuildTarget & { app: N
     // Android reaches Metro through `adb reverse`; the simulator shares this machine's network.
     devServer = o.platform === 'android' ? `http://localhost:${port}` : `http://127.0.0.1:${port}`;
   }
+  return { devServer, vetUrl };
+}
+
+async function runFlows(cfg: Loaded, o: DeviceOptions, t: BuildTarget & { app: NativeApp }, s: RunState): Promise<Result[]> {
+  const native = cfg.native!;
+  const { device, app } = t;
+  const { devServer, vetUrl } = await prepare(cfg, o, t, s.answers.port, s.reversed);
 
   const root = join(cfg.stateDir, 'device', o.platform);
   const flowDir = join(root, 'flows');

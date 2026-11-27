@@ -10,5 +10,5 @@
     "types": ["bun"],
     "paths": { "@/*": ["./test/fixture/src/*"] }
   },
-  "include": ["bin/**/*.ts", "src/**/*.ts", "test/**/*.ts", "test/**/*.tsx"]
+  "include": ["bin/**/*.ts", "bench/**/*.ts", "src/**/*.ts", "test/**/*.ts", "test/**/*.tsx"]
 }

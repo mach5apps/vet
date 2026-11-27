@@ -622,3 +622,95 @@ describe('the prebuilt web bundle', async () => {
     }
   });
 });
+
+describe('device runs with the agemu driver, against a fake agemu', () => {
+  const made: string[] = [];
+  const saved = { ...process.env };
+  afterAll(() => {
+    for (const d of made) rmSync(d, { recursive: true, force: true });
+    process.env = saved;
+  });
+  /** An app with flows, a fake adb (its emulator runs AVD Pixel_E2E), and a fake agemu that logs each call and shows `home` saying "Hello". */
+  const rig = async (flows: Record<string, string>, agemuDevices = '[{"id":"android:Pixel_E2E","name":"agemu-pixel","platform":"android","state":"booted"}]') => {
+    const dir = mkdtempSync(join(tmpdir(), 'vet-agemu-'));
+    made.push(dir);
+    const tree = JSON.stringify({ width: 1080, height: 2400, root: { role: 'window', frame: { x: 0, y: 0, w: 1080, h: 2400 }, children: [{ id: 'home', role: 'other', enabled: true, frame: { x: 0, y: 100, w: 1080, h: 200 }, children: [{ role: 'text', text: 'Hello there', frame: { x: 10, y: 110, w: 500, h: 50 } }] }] } });
+    const files: Record<string, string> = {
+      'vet.config.ts': "export default { sources: ['src'], web: { command: ['true'], port: 0 }, screens: {}, flows: 'flows', native: { ready: 'home', fingerprint: false, driver: 'agemu' } };\n",
+      'app.json': '{"expo":{"slug":"fake","scheme":"fake","android":{"package":"com.example.fake"}}}\n',
+      ...Object.fromEntries(Object.entries(flows).map(([n, t]) => [`flows/${n}.flow`, t])),
+      'bin/adb': `#!/bin/sh
+echo "$*" >> "${dir}/adb.log"
+case "$*" in
+  devices) printf 'List of devices attached\\nemulator-5554\\tdevice\\n' ;;
+  *"emu avd name"*) printf 'Pixel_E2E\\nOK\\n' ;;
+  *getprop*) echo 1 ;;
+esac
+exit 0
+`,
+      'bin/agemu': `#!/bin/sh
+echo "$*" >> "${dir}/agemu.log"
+case "$1" in
+  devices) echo '${agemuDevices}' ;;
+  ui) echo '${tree}' ;;
+  screenshot) shift; while [ "$1" != "-o" ]; do shift; done; echo png > "$2" ;;
+esac
+exit 0
+`,
+    };
+    for (const [f, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, f)), { recursive: true });
+      writeFileSync(join(dir, f), text, { mode: 0o755 });
+    }
+    process.env.PATH = `${join(dir, 'bin')}:${saved.PATH}`;
+    process.env.VET_AGEMU_WAIT_MS = '300';
+    const cfg = await loadConfig(dir);
+    const log: string[] = [];
+    const run = () => deviceRun(cfg, { platform: 'android', flows: [], release: true, log: (x) => log.push(x) });
+    const calls = (f: string) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), 'utf8') : '');
+    return { run, calls, log };
+  };
+
+  test('runs each flow from a clean launch through agemu, on the agemu device for the emulator vet picked', async () => {
+    const { run, calls } = await rig({ a: 'open /\nsee home\nsee home "Hello"\ntap home\ntap "Hello"\nstate {"x":1}\nclock +5m\nopen /settings\nshot one\n' });
+    const results = await run();
+    expect(results.map((r) => [r.name, r.ok, r.output])).toEqual([['device android a', true, undefined]]);
+    const a = calls('agemu.log');
+    expect(a).toContain('clear-data -d android:Pixel_E2E com.example.fake');
+    expect(a).toContain('launch -d android:Pixel_E2E com.example.fake --wait-id home');
+    expect(a).toContain('tap -d android:Pixel_E2E --id home');
+    expect(a).toContain('tap -d android:Pixel_E2E --contains Hello');
+    expect(a).toContain(`open -d android:Pixel_E2E fake://vet/state?patch=${encodeURIComponent('{"x":1}')}`);
+    expect(a).toContain('open -d android:Pixel_E2E fake://vet/clock?advance=300000');
+    expect(a).toContain('open -d android:Pixel_E2E fake://settings');
+    // The first `open /` is the launch itself; vet's own teardown still runs.
+    expect(a).not.toContain('fake:// ');
+    expect(calls('adb.log')).toContain('-s emulator-5554 shell am force-stop com.example.fake');
+  }, 20_000);
+
+  test('a step that never holds fails its flow, naming the step, and the next flow still runs', async () => {
+    const { run } = await rig({ a: 'open /\nsee missing\ntap home\n', b: 'open /\ngone missing\n' });
+    const results = await run();
+    const a = results.find((r) => r.name === 'device android a')!;
+    const b = results.find((r) => r.name === 'device android b')!;
+    expect(a.ok).toBe(false);
+    expect(a.output).toContain('see missing: no missing on screen');
+    expect(b.ok).toBe(true);
+  }, 20_000);
+
+  test('a device agemu did not make stops the run, saying how to make one', async () => {
+    const { run } = await rig({ a: 'open /\n' }, '[]');
+    await expect(run()).rejects.toThrow(/agemu drives only the devices it made/);
+  }, 20_000);
+});
+
+describe('agemu: finding a target on screen', async () => {
+  const { matches } = await import('../src/agemu');
+  const f = (y: number) => ({ x: 0, y, w: 100, h: 40 });
+  const t = { width: 400, height: 800, root: { frame: f(0), children: [{ id: 'row', frame: f(10), children: [{ text: 'Buy kettle', frame: f(10) }] }, { id: 'below', frame: f(900) }] } };
+  test('by id; by text the innermost holder; off-screen elements are not on screen', () => {
+    expect(matches(t, { id: 'row' }).length).toBe(1);
+    expect(matches(t, { text: 'kettle' }).map((e) => e.text)).toEqual(['Buy kettle']);
+    expect(matches(t, { id: 'below' })).toEqual([]);
+  });
+});
