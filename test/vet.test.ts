@@ -93,6 +93,13 @@ describe('maestro', () => {
     expect(y).toContain('# expect needs vet device');
   });
 
+  test("every link a flow opens is followed by accepting iOS's \"Open in\" alert", () => {
+    const y = maestroFlow('f', ['open /', 'state {"a":1}', 'open /settings'], t);
+    const links = y.split('\n').filter((l) => l.startsWith('- openLink:')).length;
+    expect(links).toBe(2);
+    expect(y.match(/- openLink: [^\n]+\n- runFlow:\n {4}when:\n {6}platform: iOS\n {6}visible: 'Open in \.\*'\n {4}commands:\n {6}- tapOn: 'Open'/g)?.length).toBe(2);
+  });
+
   test('reload relaunches keeping the save; hide and show leave and come back', () => {
     const y = maestroFlow('f', ['reload', 'hide', 'show'], t);
     expect(y).toContain('- runFlow: _vet/relaunch.yaml');
@@ -109,6 +116,9 @@ describe('maestro', () => {
     expect(dev['launch.yaml']).toContain('      platform: Android\n    commands:\n      - setPermissions:\n          permissions:\n            android.permission.ACCESS_LOCAL_NETWORK: allow');
     expect(dev['launch.yaml'].indexOf('setPermissions')).toBeGreaterThan(dev['launch.yaml'].indexOf('clearState'));
     expect(dev['launch.yaml'].indexOf('setPermissions')).toBeLessThan(dev['launch.yaml'].indexOf('openLink'));
+    // iOS 26 asks "Open in “App”?" on every custom-scheme link: tapped Open right after the link.
+    const accept = "      runFlow:\n          when:\n            platform: iOS\n            visible: 'Open in .*'\n          commands:\n            - tapOn: 'Open'";
+    expect(dev['launch.yaml']).toContain(`openLink: "exp+x://expo-development-client/?url=http%3A%2F%2Flocalhost%3A8082&disableOnboarding=1&__expo_disable_fab=1&__expo_disable_auto_launch=1"\n      -${accept.slice(5)}`);
     expect(dev['relaunch.yaml']).not.toContain('clearState');
     expect(dev['relaunch.yaml']).toContain('exp+x://');
     const release = supportFlows(t);
@@ -718,5 +728,37 @@ describe('agemu: finding a target on screen', async () => {
     expect(matches(t, { id: 'row' }).length).toBe(1);
     expect(matches(t, { text: 'kettle' }).map((e) => e.text)).toEqual(['Buy kettle']);
     expect(matches(t, { id: 'below' })).toEqual([]);
+  });
+
+  test("iOS's \"Open in\" alert: its Open button only when the alert's title is on screen", async () => {
+    const { openAlertButton } = await import('../src/agemu');
+    const open = { role: 'button', label: 'Open', frame: { x: 615, y: 1350, w: 420, h: 144 } };
+    const alert = { width: 1206, height: 2622, root: { frame: f(0), children: [{ label: 'Open in “Crumbtrail (Dev)”?', frame: f(900) }, { role: 'button', label: 'Cancel', frame: f(1000) }, open] } };
+    expect(openAlertButton(alert)).toBe(open);
+    // An app's own "Open" button, with no alert, is left alone.
+    expect(openAlertButton({ width: 1206, height: 2622, root: { frame: f(0), children: [open] } })).toBeUndefined();
+  });
+});
+
+describe('the iOS build identity vet records with the fingerprint', async () => {
+  const { buildIdentity } = await import('../src/fingerprint');
+  const made: string[] = [];
+  afterAll(() => {
+    for (const d of made) rmSync(d, { recursive: true, force: true });
+  });
+  const app = (dylib: string) => {
+    const dir = join(mkdtempSync(join(tmpdir(), 'vet-app-')), 'X.app');
+    made.push(dirname(dir));
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'Info.plist'), '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>X</string></dict></plist>');
+    writeFileSync(join(dir, 'X'), 'stub');
+    writeFileSync(join(dir, 'X.debug.dylib'), dylib);
+    return dir;
+  };
+  test('the same build copied again (as Maestro reinstalls it) is the same; a rebuilt one is not', () => {
+    const a = buildIdentity(app('code v1'));
+    expect(a).toMatch(/^sha256:[0-9a-f]{32}$/);
+    expect(buildIdentity(app('code v1'))).toBe(a);
+    expect(buildIdentity(app('code v2'))).not.toBe(a);
   });
 });

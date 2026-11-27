@@ -10,7 +10,8 @@
 // since the simulator is on this machine and its app's data is wiped by every launch. Both note
 // when the build was installed, so a build installed some other way afterwards isn't taken for it.
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -83,11 +84,21 @@ function installed(t: BuildTarget): string | undefined {
   const r = spawnSync('xcrun', ['simctl', 'get_app_container', t.device, t.appId, 'app'], { encoding: 'utf8', timeout: 20_000 });
   const app = (r.stdout ?? '').trim();
   if (r.status !== 0 || !app) return undefined;
-  try {
-    return String(statSync(join(app, 'Info.plist')).mtimeMs);
-  } catch {
-    return 'installed';
-  }
+  return buildIdentity(app);
+}
+
+/**
+ * Which build an iOS app bundle is: a hash of its Info.plist, executable and (in a debug build)
+ * the `.debug.dylib` holding the code. Not the install time: Maestro's clearState reinstalls the
+ * same .app on iOS, and that must not read as a new build.
+ */
+export function buildIdentity(app: string): string {
+  const plist = join(app, 'Info.plist');
+  if (!existsSync(plist)) return 'installed';
+  const exe = spawnSync('plutil', ['-extract', 'CFBundleExecutable', 'raw', plist], { encoding: 'utf8', timeout: 10_000 }).stdout?.trim();
+  const h = createHash('sha256');
+  for (const f of [plist, ...(exe ? [join(app, exe), join(app, `${exe}.debug.dylib`)] : [])]) if (existsSync(f)) h.update(readFileSync(f));
+  return `sha256:${h.digest('hex').slice(0, 32)}`;
 }
 
 function readRecord(t: BuildTarget): { hash: string; installed?: string } | undefined {

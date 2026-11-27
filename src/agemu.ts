@@ -113,6 +113,8 @@ export interface Run {
   vetUrl: string;
   /** Runs after the app's data is cleared and before it starts: gives back what clearing revoked (see grantLocalNetwork). */
   afterClear?: () => void | Promise<void>;
+  /** Whether the last link opened on iOS raised the "Open in “App”?" alert: then the next one is waited for. */
+  prompted?: boolean;
   outDir: string;
   baselines: { dir: string; record: boolean };
   /** Waits for a condition: tests make it instant. */
@@ -166,6 +168,43 @@ async function reach(r: Run, target: Target): Promise<Element> {
   }
 }
 
+/** iOS's alert over a custom-scheme link: its Open button, when it's on screen. */
+export function openAlertButton(t: Tree): Element | undefined {
+  let titled = false;
+  let open: Element | undefined;
+  walk(t.root, (e) => {
+    if (/^Open in /.test(textOf(e))) titled = true;
+    if (e.label === 'Open') open ??= e;
+  });
+  return titled ? open : undefined;
+}
+
+/**
+ * Opens a link. An iOS 26 simulator asks "Open in “App”?" over the app on every custom-scheme link
+ * and doesn't keep the answer (see openLink in maestro.ts), so on iOS this taps Open when the
+ * alert shows. It waits up to 3 s for the alert while links have been raising it, and otherwise
+ * looks once, so a simulator that remembers the answer pays one screen read.
+ */
+async function openUrl(r: Run, url: string, what: string) {
+  await must(r, ['open', url], what);
+  if (r.platform !== 'ios') return;
+  const end = Date.now() + (r.prompted === false ? 0 : 3000);
+  for (;;) {
+    const res = await r.call(['ui', '--json']);
+    const b = res.ok ? openAlertButton(JSON.parse(res.out) as Tree) : undefined;
+    if (b) {
+      await must(r, ['tap', String(Math.round(b.frame.x + b.frame.w / 2)), String(Math.round(b.frame.y + b.frame.h / 2))], `accept "Open in" for ${what}`);
+      r.prompted = true;
+      return;
+    }
+    if (Date.now() >= end) {
+      r.prompted = false;
+      return;
+    }
+    await Bun.sleep(r.pollMs ?? 100);
+  }
+}
+
 async function start(r: Run, clean: boolean) {
   if (clean) {
     await r.call(['terminate', r.appId]);
@@ -177,9 +216,20 @@ async function start(r: Run, clean: boolean) {
   const launch = r.devServer ? ['open', devClientLink(r.slug, r.devServer), ...wait] : ['launch', r.appId, ...wait];
   let last = '';
   for (let i = 0; i < 3; i++) {
-    const res = await r.call(launch, 90_000);
-    if (res.ok) return;
-    last = res.out.split('\n')[0];
+    if (r.devServer && r.platform === 'ios') {
+      // The link raises iOS's "Open in" alert, which a wait inside `agemu open` can't get past.
+      try {
+        await openUrl(r, devClientLink(r.slug, r.devServer), 'the dev-client link');
+        if (r.ready) await until(r, `no ${r.ready} after 60 s`, (t) => matches(t, { id: r.ready! })[0], 60_000);
+        return;
+      } catch (e) {
+        last = (e as Error).message;
+      }
+    } else {
+      const res = await r.call(launch, 90_000);
+      if (res.ok) return;
+      last = res.out.split('\n')[0];
+    }
     await r.call(['terminate', r.appId]);
   }
   throw new StepError(`the app did not start${r.ready ? ` (no ${r.ready})` : ''}: ${last}`);
@@ -190,7 +240,7 @@ export async function step(r: Run, s: Step, first: boolean, expectId: () => stri
   switch (s.kind) {
     case 'open': {
       const path = s.route.replace(/^\//, '');
-      if (path !== '' || !first) await must(r, ['open', `${r.scheme}://${path}`], `open ${s.route}`);
+      if (path !== '' || !first) await openUrl(r, `${r.scheme}://${path}`, `open ${s.route}`);
       return;
     }
     case 'tap': {
@@ -237,17 +287,17 @@ export async function step(r: Run, s: Step, first: boolean, expectId: () => stri
       await must(r, ['launch', r.appId], 'come back to the app');
       return;
     case 'clock':
-      await must(r, ['open', vetLink(r.scheme, 'clock', { advance: s.ms })], 'clock');
+      await openUrl(r, vetLink(r.scheme, 'clock', { advance: s.ms }), 'clock');
       return;
     case 'clockAt':
-      await must(r, ['open', vetLink(r.scheme, 'clock', { at: s.at })], 'clock at');
+      await openUrl(r, vetLink(r.scheme, 'clock', { at: s.at }), 'clock at');
       return;
     case 'state':
-      await must(r, ['open', vetLink(r.scheme, 'state', { patch: JSON.stringify(s.patch) })], 'state');
+      await openUrl(r, vetLink(r.scheme, 'state', { patch: JSON.stringify(s.patch) }), 'state');
       return;
     case 'expect': {
       const id = expectId();
-      await must(r, ['open', vetLink(r.scheme, 'expect', { id, path: s.path, op: s.op, value: JSON.stringify(s.value), to: r.vetUrl })], 'expect');
+      await openUrl(r, vetLink(r.scheme, 'expect', { id, path: s.path, op: s.op, value: JSON.stringify(s.value), to: r.vetUrl }), 'expect');
       const a = (await (await fetch(`${r.vetUrl}/expect/${encodeURIComponent(id)}`)).json()) as { ok: boolean; message?: string };
       if (!a.ok) throw new StepError(a.message ?? `expect ${s.path} ${s.op} ${JSON.stringify(s.value)} failed`);
       return;

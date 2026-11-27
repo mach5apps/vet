@@ -238,6 +238,9 @@ different under agemu:
 - Hand-written Maestro flows (`native.maestro`) don't run; `shot` captures and records baselines
   but doesn't compare them yet.
 - Each flow starts from `agemu clear-data` (and no keychain wipe on iOS), then the dev-client link.
+- On iOS, agemu's screen lists only accessibility elements (buttons, text, inputs). A test ID on
+  a plain container view (a screen's root, say) isn't on it, so a `native.ready` or `see` on one
+  never holds under agemu, while Maestro finds it. Point them at an accessible element instead.
 
 To measure both on one device, from the app's directory:
 `bun node_modules/@mach5apps/vet/bench/device-drivers.ts android` (or `ios`). It makes and boots
@@ -280,6 +283,13 @@ On Android 17 (SDK 37, the image agemu makes), a debug build can't reach Metro w
 app's data revokes it, so after each clear both drivers grant it again before the link: Maestro
 with `setPermissions` (Maestro 2.1 or later), agemu with `adb shell pm grant`. Older Android has
 no such permission and ignores the grant.
+
+On an iOS 26 simulator, every custom-scheme link (the dev-client link, and each `open`, `state`,
+`clock` and `expect` link) raises "Open in “App”?" over the app, and the simulator doesn't keep
+the answer. Both drivers tap Open when it shows: Maestro with a conditional step after each
+`openLink` (about 1.4 s when there's no alert), agemu by reading the screen after each `open`.
+The dev build's recorded identity on iOS is a hash of its Info.plist, executable and debug dylib,
+not its install time, because Maestro's `clearState` reinstalls the same `.app` on iOS.
 
 ```ts
 native: {
