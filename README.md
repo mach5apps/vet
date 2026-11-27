@@ -54,10 +54,11 @@ use `bun run vet <verb>`.
 | `vet flows [<name>...]` | Run user flows on the web |
 | `vet flows --maestro <dir>` | Write the flows as Maestro YAML, for iOS and Android (to look at or hand on; to run them, `vet device`) |
 | `vet device ios\|android [<flow>...]` | Run the flows on a simulator or emulator with Maestro (see Device runs) |
+| `vet device build ios\|android` | Build and install the dev build, and record its native fingerprint |
 | `vet test [<file>...]` | Unit and property tests |
 | `vet proof` | `affected`, then `.vet/proof/proof.md` and screenshots for the PR |
 | `vet gate` | Everything, from cold (fresh web server, no `.vet/*tsbuildinfo`); run before a PR is ready |
-| `vet server [stop]` | The warm web server vet reuses |
+| `vet server [stop]` | The warm web server vet reuses (`stop` stops the device server too, after closing the app on the device) |
 | `vet note "<text>"` | Log tooling friction to `.vet/notes.md` |
 
 `affected`, `proof` and `gate` first check the app for merge conflicts: a file git still holds as
@@ -121,6 +122,25 @@ A change to a global file (`package.json`, `app.json`, `vet.config.ts`, `tsconfi
 `metro.config.js`, the lockfile) runs everything. Platform files count together: a change to
 `storage.web.ts` reaches whatever imports `./storage`.
 
+**Files the config imports** (shared test fixtures, say, that screens' `state` steps are built
+from) are followed too: vet loads `vet.config.ts` as it was at the base, with those files as they
+were there, and runs the screens whose setup (route, file or steps) changed, and the flows that
+name them. Adding a fixture nothing uses yet runs no screen. Tests are followed by import as
+usual. Don't list such a file in `global`: that runs everything, and `plan` says it could be
+traced. When vet can't load the old config, it runs every screen and says why (`?` in `plan`).
+
+## Worktrees side by side
+
+Each checkout runs its own dev servers. vet reuses a server only when it is this checkout's: the
+process listening on the port is the one vet started here (or its child), or runs from this app's
+directory. When another checkout or app holds the configured port, vet says whose it is (pid,
+command, directory) and starts this checkout's on the next free port, remembered in
+`.vet/<server>.port` until `vet server stop`. So two worktrees can run `vet affected` and
+`vet device android` one after the other without stopping each other's servers, and neither tests
+the other's code. To pin a checkout's ports, set `VET_PORT` (web) and `VET_DEVICE_PORT` (Metro for
+the dev build); vet fails rather than move off a port you named. Android emulators are shared, and
+a device run reverses whatever port this checkout's Metro is on.
+
 ## Device runs
 
 `vet device android` (or `ios`) runs the same `.flow` files on a booted emulator or simulator with
@@ -129,32 +149,73 @@ slow check, minutes rather than seconds, for what the web can't show: native tab
 SwiftUI and Compose controls, the keyboard, a real backend. `affected` and `gate` never run it.
 
 ```sh
-vet device android                      # every flow, on the one emulator that is up
+vet device build android                # once, and after a native change: build, install, record
+vet device android                      # every flow, on the emulator that is up (or one vet boots)
 vet device ios check-in relaunch        # two flows, on the booted simulator (macOS)
 vet device android --record             # write screenshot baselines instead of comparing
 vet device android --release            # an installed release build: no dev server
 vet device android --device emulator-5556
+vet device android --no-boot            # stop, rather than boot an AVD, when none is up
 ```
 
 It runs from macOS or Linux (WSL included), not Windows. Android needs `adb` (on PATH, or under
 `ANDROID_HOME`); iOS needs macOS with Xcode. Both need Maestro
 (`curl -fsSL https://get.maestro.mobile.dev | bash`) and a JDK 17+; vet looks past a `JAVA_HOME`
-that points at an older one (macOS `java_home`, `/usr/lib/jvm`, Android Studio's JBR).
+that points at an older one (macOS `java_home`, `/usr/lib/jvm`, Android Studio's JBR, a JDK
+unpacked in `~/.local/share` or `~/.local/lib`). A fresh shell often lacks what a login shell sets,
+so vet sets `ANDROID_HOME` from the SDK it finds (Gradle fails "SDK location not found" without
+it) and puts a `node` on PATH when there is none (`~/.local/share/node-*`, nvm, fnm, mise, Volta),
+for everything it starts.
 
 A run:
 
-1. finds the device: the one that is up, or `--device <adb serial | simulator UDID>`;
-2. runs `native.before` from the app (reset a test account, seed a local backend); failing stops the run;
+1. finds the device: the one that is up, or `--device <adb serial | simulator UDID>`. On Android it
+   first makes sure adb answers (see WSL below), and when no device is up it boots one (unless
+   `--no-boot`): `VET_AVD`, else `native.android.avd`, else the first AVD, with
+   `-no-snapshot-save -no-boot-anim`, waiting for Android to finish booting. It warns when the
+   AVD has less than 4 GB of RAM: with Android Studio's 2 GB default, a dev build starts so slowly
+   that Android kills it at launch, and every flow fails;
+2. checks the dev build on the device was built from this tree's native code (below), in seconds;
+3. runs `native.before` from the app (reset a test account, seed a local backend); failing stops the run;
 3. steadies the device for screenshots: Android's demo-mode status bar (12:00, full battery, no
    notifications), animations off, the soft keyboard always shown; the simulator's status bar at 9:41;
-4. on Android, `adb reverse`s Metro's port and `native.reverse` (a local backend's), so the
-   emulator reaches this machine as `localhost`;
-5. starts Metro for the dev build (`native.server`, by default
+4. starts this checkout's Metro for the dev build (`native.server`, by default
    `bunx expo start --dev-client --port 8082`, beside the web server), reused like the web server
    (`vet server stop` stops both), and bundles once before the app asks;
+5. on Android, `adb reverse`s Metro's port, vet's answer server and `native.reverse` (a local
+   backend's), so the emulator reaches this machine as `localhost`;
 6. writes the flows as Maestro YAML into `.vet/device/<platform>/flows/` and runs them, with the
    hand-written ones, in one `maestro test`; each flow's result comes from Maestro's JUnit report.
-   Maestro's screenshots and logs are in `.vet/device/<platform>/out/` and `maestro.log`.
+   Maestro's screenshots and logs are in `.vet/device/<platform>/out/` and `maestro.log`;
+7. then, pass or fail, closes the app and removes every forward it made. Left behind, the dev
+   client keeps reconnecting through a forward to a stopped server, and each refused connection
+   blocks adb's server for about two minutes: every adb command, and the next run, hangs.
+   `vet server stop` does the same for the device server's forward before stopping it.
+
+**Nothing waits forever.** Every adb call has a time limit (15 s, `VET_ADB_TIMEOUT_MS`): a wedged
+adb ends the run saying so, and what to do. Maestro is stopped when it prints nothing for
+`native.idleMinutes` (default 5), and the run says which flow it was on.
+
+**A stale dev build stops the run.** A dev build carries the native code it was built with; Metro
+only serves JavaScript. Add a native module after the build and the app crashes at launch, so every
+flow fails at its first step. `vet device build <platform>` runs `native.build` (default
+`bunx expo run:<platform> --no-bundler`) and records the tree's native fingerprint
+([`@expo/fingerprint`](https://docs.expo.dev/versions/latest/sdk/fingerprint/), honouring the app's
+`fingerprint.config.js`) beside the build: on the device for Android
+(`/data/local/tmp/<appId>.fingerprint`), in `~/.vet/fingerprints/` for a simulator. Every run
+compares it with the tree's first, and on a mismatch stops with both hashes and the rebuild
+command. `vet device record <platform>` records it for a build made from this tree some other way;
+`native.fingerprint: false` turns the check off. The app's `fingerprint.config.js` should skip
+`PackageJsonScriptsAll` (and `ExpoConfigVersions`), or adding a package script counts as a native
+change. With no config, vet skips both itself. If a flow still fails and logcat shows
+`Cannot find native module`, the failure says to rebuild.
+
+**WSL.** The emulator is the Windows one (`/mnt/c/Users/*/AppData/Local/Android/Sdk/emulator/emulator.exe`),
+which WSL starts directly. With mirrored networking (`networkingMode=mirrored` in `.wslconfig`), the
+Linux adb sees it. `adb start-server` can hang forever on WSL, waiting on a USB scan that never ends.
+When adb doesn't answer in 5 s, vet restarts its server in the foreground, detached
+(`adb nodaemon server`, logged to `.vet/adb-server.log`), and warns about a Windows `adb.exe`
+holding port 5037 (`taskkill.exe /F /IM adb.exe`).
 
 Each flow starts from a clean install: `clearState` (and the keychain on iOS), then the dev
 client's link to Metro (`exp+<slug>://expo-development-client/?url=…&disableOnboarding=1&__expo_disable_fab=1&__expo_disable_auto_launch=1`: no intro sheet, and no floating tools button or dev menu over the app), which
@@ -173,6 +234,9 @@ native: {
   maestro: '.maestro',                         // hand-written flows (not subflows/, not config.yaml)
   baselines: 'flows/baselines',               // default
   threshold: 97,                              // default, in percent
+  android: { avd: 'Pixel_9_Pro_E2E' },        // booted when no device is up: the baselines' device
+  build: { android: ['bunx', 'expo', 'run:android', '--no-bundler'], env: { APP_VARIANT: 'development' } },
+  idleMinutes: 5,                             // default
 },
 ```
 
@@ -180,7 +244,9 @@ native: {
 
 **Steps on a device.** Most steps map straight to Maestro (`tap` → `tapOn`, `see` → `assertVisible`,
 `hide` → the home button, `show` → back to the app). `see x "text"` and `label x "text"` match an
-element with that id whose text or accessibility label contains the text. `wait` only waits for
+element with that id whose text or accessibility label contains the text. For `see`, as on the
+web, the text may be on one of the element's children: on Android a View with a test id has no
+text of its own. Text matches across lines. `wait` only waits for
 animations to end. `shot <name>` compares the screen against `<baselines>/<platform>/<name>.png`
 (below `threshold` fails); with `--record` it writes that file, and with no baseline yet it only
 captures. Baselines depend on the device, so record and compare on the same emulator or simulator.

@@ -43,11 +43,35 @@ export interface MaestroTarget {
 
 const q = (s: string) => JSON.stringify(s);
 const regex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+// Dot-all, so text that wraps onto more lines still matches, as it does on the web.
+const holding = (text: string) => q(`(?s).*${regex(text)}.*`);
 const sel = (t: Target, contains?: string, indent = 4) => {
-  const lines = 'id' in t ? [`id: ${q(t.id)}`] : [`text: ${q(`.*${regex(t.text)}.*`)}`];
-  if (contains !== undefined) lines.push(`text: ${q(`.*${regex(contains)}.*`)}`);
+  const lines = 'id' in t ? [`id: ${q(t.id)}`] : [`text: ${holding(t.text)}`];
+  if (contains !== undefined) lines.push(`text: ${holding(contains)}`);
   return lines.map((l) => `${' '.repeat(indent)}${l}`).join('\n');
 };
+
+/**
+ * `see <id> "<text>"`: the element holds the text itself, or one of its children does. On the web
+ * an element's text includes its children's; on Android a React Native View with a testID has no
+ * text of its own, and the text is on a child. Maestro has no "or", so: when the element doesn't
+ * hold it itself, a child must, and the pair is retried so either shape may appear late.
+ */
+const seeWithin = (id: string, text: string) => [
+  '- retry:',
+  '    maxRetries: 2',
+  '    commands:',
+  '      - runFlow:',
+  '          when:',
+  '            notVisible:',
+  `              id: ${q(id)}`,
+  `              text: ${holding(text)}`,
+  '          commands:',
+  '            - assertVisible:',
+  `                id: ${q(id)}`,
+  '                containsDescendants:',
+  `                  - text: ${holding(text)}`,
+];
 
 /**
  * Scrolls until the target is on screen, as Playwright does before it acts on an element: Maestro
@@ -131,7 +155,10 @@ export function maestroFlow(name: string, lines: string[], t: MaestroTarget): st
         break;
       }
       case 'tap': out.push(reach(s.target), '- tapOn:', sel(s.target)); break;
-      case 'see': out.push('- assertVisible:', sel(s.target, s.text)); break;
+      case 'see':
+        if ('id' in s.target && s.text !== undefined) out.push(...seeWithin(s.target.id, s.text));
+        else out.push('- assertVisible:', sel(s.target, s.text));
+        break;
       case 'gone': out.push('- assertNotVisible:', sel(s.target)); break;
       case 'label': out.push('- assertVisible:', sel(s.target, s.text)); break;
       case 'type': out.push(reach(s.target), '- tapOn:', sel(s.target), '- eraseText', `- inputText: ${q(s.text)}`); break;

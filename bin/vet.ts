@@ -13,7 +13,8 @@ import { flowJob, screenJob } from '../src/screens';
 import { ensureServer, stop, stopServer } from '../src/server';
 import { parseFlow, parseStep } from '../src/steps';
 import { maestroFiles } from '../src/maestro';
-import { deviceRun, DeviceSetupError, nativeApp } from '../src/device';
+import { deviceRun, DeviceSetupError, nativeApp, releaseDevices, target } from '../src/device';
+import { build, recordFingerprint } from '../src/fingerprint';
 import { checkScreen } from '../src/checks';
 import { describeConflicts, findConflicts } from '../src/conflicts';
 
@@ -25,8 +26,10 @@ const HELP = `vet: check what a change touches, prove it on the real UI, gate be
   vet drive "<step>"...         drive the app step by step (see steps below), then check the screen
   vet flows [<name>...]         run user flows (flows/*.flow) on the web
   vet flows --maestro <dir>     write the flows as Maestro YAML for iOS and Android
-  vet device ios|android [<flow>...] [--record] [--release] [--device <id>]
+  vet device ios|android [<flow>...] [--record] [--release] [--device <id>] [--no-boot]
                                 run the flows on a simulator or emulator with Maestro
+  vet device build ios|android  build and install the dev build, and record its native fingerprint
+  vet device record ios|android record the fingerprint of a dev build made from this tree some other way
   vet test [<file>...]          the unit and property tests (all, or the files given)
   vet proof [--base <ref>]      affected, then a proof note with screenshots for the PR
   vet gate                      everything: lint, types, every test, screen and flow
@@ -35,7 +38,8 @@ const HELP = `vet: check what a change touches, prove it on the real UI, gate be
 
 Options: --json (machine output), --app <dir>, --base <ref> (default origin/main), -j <n>.
 device:  --record (write screenshot baselines), --release (a release build: no dev server),
-         --device <id> (an adb serial or simulator UDID, when more than one is up).
+         --device <id> (an adb serial or simulator UDID, when more than one is up),
+         --no-boot (Android: don't boot an AVD when no device is up).
 
 Steps: open <route> · tap <id|"text"> · see <id|"text"> ["text"] · gone <id> · type <id> <text>
        label <id> "text" · enabled|disabled <id> · checked|unchecked <id>
@@ -55,6 +59,7 @@ const { values: opts, positionals } = parseArgs({
     record: { type: 'boolean' },
     release: { type: 'boolean' },
     device: { type: 'string' },
+    'no-boot': { type: 'boolean' },
     j: { type: 'string', short: 'j' },
     help: { type: 'boolean', short: 'h' },
   },
@@ -114,6 +119,7 @@ function describe(cfg: Loaded, plan: Plan) {
   const rel = (f: string) => relative(cfg.appDir, f);
   say(`${plan.changed.length} changed file(s) since ${opts.base ?? defaultBase(cfg.repoDir)}${plan.everything ? ': a global file changed, so everything runs' : ''}`);
   for (const [k, v] of Object.entries(plan.reasons)) say(`  · ${k}: ${v}`);
+  for (const u of plan.unsure ?? []) say(`  ? ${u}`);
   if (!plan.typecheck && plan.tests.length + plan.screens.length + plan.flows.length === 0) say('  nothing in the app is affected');
   return { ...plan, changed: plan.changed.map(rel) };
 }
@@ -136,7 +142,7 @@ function dropBuildInfo(cfg: Loaded) {
 }
 
 async function affected(cfg: Loaded) {
-  const plan = planFromGit(cfg, opts.base ?? defaultBase(cfg.repoDir));
+  const plan = await planFromGit(cfg, opts.base ?? defaultBase(cfg.repoDir));
   const info = describe(cfg, plan);
   const results = await execute(cfg, [...(plan.typecheck ? typecheckJob(cfg) : []), ...lintJob(cfg, plan.changed), ...testJob(cfg, plan.tests)], () => browserJobs(cfg, plan.screens, plan.flows));
   return { results, info };
@@ -150,7 +156,7 @@ async function main(): Promise<number> {
   const cfg = await loadConfig(process.cwd(), opts.app);
   switch (verb) {
     case 'plan': {
-      const plan = planFromGit(cfg, opts.base ?? defaultBase(cfg.repoDir));
+      const plan = await planFromGit(cfg, opts.base ?? defaultBase(cfg.repoDir));
       const info = describe(cfg, plan);
       if (opts.json) console.log(JSON.stringify(info, null, 2));
       return 0;
@@ -183,10 +189,20 @@ async function main(): Promise<number> {
       return report(cfg, 'flows', await execute(cfg, [], () => browserJobs(cfg, [], names)), started, !!opts.json);
     }
     case 'device': {
-      const platform = args[0];
-      if (platform !== 'ios' && platform !== 'android') throw new Error('vet device takes a platform: vet device ios|android [<flow>...]');
+      const sub = args[0] === 'build' || args[0] === 'record' ? args[0] : undefined;
+      const platform = sub ? args[1] : args[0];
+      if (platform !== 'ios' && platform !== 'android') throw new Error('vet device takes a platform: vet device [build|record] ios|android [<flow>...]');
       try {
-        const results = await deviceRun(cfg, { platform, flows: args.slice(1), record: opts.record, release: opts.release, device: opts.device, log: say, stream: !opts.json });
+        const o = { platform, flows: args.slice(sub ? 2 : 1), record: opts.record, release: opts.release, device: opts.device, noBoot: opts['no-boot'], log: say, stream: !opts.json } as const;
+        if (sub) {
+          const t = await target(cfg, { ...o, flows: [] });
+          if (sub === 'record') {
+            recordFingerprint(cfg, t, say);
+            return 0;
+          }
+          return build(cfg, t, say, !opts.json);
+        }
+        const results = await deviceRun(cfg, { ...o, flows: [...o.flows] });
         for (const r of results) say(line(r));
         return report(cfg, 'device', results, started, !!opts.json);
       } catch (e) {
@@ -265,6 +281,8 @@ async function main(): Promise<number> {
     case 'server': {
       if (args[0] === 'stop') {
         const web = stopServer(cfg);
+        // First the app and its forward on the device: left calling a stopped Metro, it wedges adb.
+        await releaseDevices(cfg, say);
         const device = stop(cfg, 'device-server');
         say(web || device ? `stopped ${[web && 'the web server', device && 'the device dev server'].filter(Boolean).join(' and ')}` : 'no server vet started is running');
         return 0;
