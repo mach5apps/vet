@@ -3,6 +3,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { cpus, totalmem } from 'node:os';
 import { join } from 'node:path';
 
+import { ago } from './cache';
 import type { Finding } from './checks';
 import type { Loaded } from './config';
 
@@ -18,12 +19,19 @@ export interface Result {
   skipped?: string;
   /** Failed, then passed when run again alone: it passes, and is reported so someone fixes it. */
   flaky?: string;
+  /** Not run: the same inputs passed before (see cache.ts). When, and how long it took then. */
+  cached?: { at: number; ms: number };
 }
 
 export interface Job {
   name: string;
-  run(): Promise<Omit<Result, 'name' | 'ms' | 'failing'> & { ok: boolean }>;
+  /** About how long it takes (the last run's time): the longest start first, so none is left to run alone at the end. */
+  est?: number;
+  run(): Promise<Omit<Result, 'name' | 'ms' | 'failing'> & { ok: boolean; modules?: string[] | null }>;
 }
+
+/** What a job's run hands back besides its result: the modules a browser job's bundle held. */
+export const modulesOf = new WeakMap<Result, string[] | null>();
 
 /**
  * Browser jobs to run at once: one per core, but no more than one per 2 GB of memory. Each job loads
@@ -36,9 +44,11 @@ export const jobs = (n = Math.min(cpus().length, Math.floor(totalmem() / 2 ** 31
 async function once(cfg: Loaded, job: Job): Promise<Result> {
   const t = Date.now();
   try {
-    const out = await job.run();
+    const { modules, ...out } = await job.run();
     const failing = out.findings.filter((f) => f.level === 'error' && !(cfg.allow ?? []).includes(f.rule)).length;
-    return { ...out, name: job.name, ms: Date.now() - t, failing, ok: out.ok && failing === 0 };
+    const r: Result = { ...out, name: job.name, ms: out.cached ? 0 : Date.now() - t, failing, ok: out.ok && failing === 0 };
+    if (modules !== undefined) modulesOf.set(r, modules);
+    return r;
   } catch (e) {
     return { name: job.name, ok: false, ms: Date.now() - t, findings: [], failing: 1, output: (e as Error).message.split('\n').slice(0, 12).join('\n') };
   }
@@ -53,10 +63,12 @@ export async function runAll(cfg: Loaded, list: Job[], opts: { limit?: number; r
   const limit = opts.limit ?? jobs();
   const results: Result[] = new Array(list.length);
   const failed: number[] = [];
+  // Longest first (by the last run's times); ties keep the list's order.
+  const order = list.map((_, i) => i).sort((a, b) => (list[b].est ?? 0) - (list[a].est ?? 0) || a - b);
   let next = 0;
   const worker = async () => {
-    while (next < list.length) {
-      const i = next++;
+    while (next < order.length) {
+      const i = order[next++];
       const r = await once(cfg, list[i]);
       results[i] = r;
       if (!r.ok && opts.retry) failed.push(i);
@@ -90,6 +102,8 @@ const secs = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
 
 export function line(r: Result): string {
   const mark = r.skipped ? '-' : r.ok ? (r.flaky ? '~' : '✓') : '✗';
+  const notes = r.findings.length ? ` · ${r.failing} failing, ${r.findings.length - r.failing} noted` : '';
+  if (r.cached) return `${mark} ${r.name.padEnd(28)} cached (same inputs passed ${ago(r.cached.at)}, in ${secs(r.cached.ms)})${notes}`;
   const extra = r.skipped ? ` (${r.skipped})` : r.flaky ? ` (flaky: failed, then passed alone: ${r.flaky})` : r.findings.length ? ` · ${r.failing} failing, ${r.findings.length - r.failing} noted` : '';
   return `${mark} ${r.name.padEnd(28)} ${secs(r.ms).padStart(6)}${extra}`;
 }
@@ -111,7 +125,10 @@ export function report(cfg: Loaded, verb: string, results: Result[], started: nu
   else {
     for (const r of results) if (r.findings.length || (!r.ok && r.output) || r.shots?.length) console.log(`\n${r.name}\n${details(r).join('\n')}`);
     const flaky = results.filter((r) => r.flaky).length;
-    console.log(`\n${ok ? 'PASS' : 'FAIL'} ${verb} in ${secs(Date.now() - started)}${flaky ? ` (${flaky} flaky: see the ~ lines)` : ''}`);
+    const cached = results.filter((r) => r.cached).length;
+    const ran = results.length - cached;
+    const parts = [flaky && `${flaky} flaky: see the ~ lines`, cached && `${ran} ran, ${cached} cached: same inputs as an earlier pass; --no-cache runs them`].filter(Boolean);
+    console.log(`\n${ok ? 'PASS' : 'FAIL'} ${verb} in ${secs(Date.now() - started)}${parts.length ? ` (${parts.join('; ')})` : ''}`);
   }
   return ok ? 0 : 1;
 }
