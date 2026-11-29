@@ -71,9 +71,12 @@ use `bun run vet <verb>`.
 | `vet device build ios\|android` | Build and install the dev build, and record its native fingerprint |
 | `vet test [<file>...]` | Unit and property tests |
 | `vet proof` | `affected`, then `.vet/proof/proof.md` and screenshots for the PR |
-| `vet gate` | Everything, from cold (fresh web server, no `.vet/*tsbuildinfo`); run before a PR is ready |
+| `vet gate` | Everything, from cold (fresh web server, no `.vet/*tsbuildinfo`), except passes whose inputs are unchanged; run before a PR is ready |
 | `vet server [stop]` | The warm web server vet reuses (`stop` stops the device server too, after closing the app on the device) |
 | `vet note "<text>"` | Log tooling friction to `.vet/notes.md` |
+
+Every verb that runs checks takes `--no-cache`: run them all, even those whose inputs match an
+earlier pass (see [Cached passes](#cached-passes)).
 
 `affected`, `proof` and `gate` first check the app for merge conflicts: a file git still holds as
 unmerged, or a line starting with `<<<<<<< ` or `>>>>>>> ` in any tracked or untracked text file
@@ -87,6 +90,41 @@ memory, since each loads the whole app (`-j <n>` overrides). A screen or flow th
 more, alone, after the rest. If it passes then, it passes as **flaky**: a `~` line, a count after
 PASS, `flaky` in `--json`, "pass (flaky)" in the proof. Fix flaky ones: load or a race in the flow
 or the app made it fail. One that fails twice fails.
+
+## Cached passes
+
+A check that passed is not run again while everything it read is the same: it shows as
+`✓ <name> cached (same inputs passed 4 min ago, in 2.3s)`, its screenshots are put back in
+`.vet/shots`, and PASS says how many ran and how many were cached. On Driftlight (4 cores) a
+`gate` with nothing changed takes 0.25 s instead of about 2 minutes, and `affected` run again on the
+same branch 0.5 s instead of 20 s. What each check is keyed on, all by content hash:
+
+- **Type check and lint**: every TypeScript, JavaScript and JSON file git sees in the app, and the lockfile.
+- **Tests**: every file git sees in the app (a test can read any of them).
+- **A screen or flow**: the exact files its bundle held. After each job vet reads the page's module
+  registry (Metro's `__r.getModules()` in the dev bundle: every module it was served, the app's and
+  node_modules', not only the ones that ran), and keeps them with their hashes, like a compiler's
+  depfile. Also in the key: the job's own steps or flow text, which files exist under `sources` (a
+  route added or removed), the `global` files with `.env*`, `babel.config.js` and `patches/`, the
+  web server's command and env, `EXPO_PUBLIC_*`, the viewport, `platforms` and `allow`, vet's own
+  source, Playwright's version and the browser. Where vet can't read the registry (a production
+  bundle), the job is keyed on every file git sees in the app.
+
+Expo Router loads every route, so a change to any app source reruns every screen and flow; a change
+to a test, a flow, a doc or a screenshot reruns only what reads it. Each check keeps its last 4
+passes, so undoing an edit finds its pass again.
+
+What it never does: keep a failure, a flaky pass (one that needed its retry), or a pass whose files
+changed while it ran (each file is hashed as the run starts and again when the check passes).
+`gate` takes only passes seen on a web server started fresh for their run, as its own is; a pass
+on a warm server (its watcher could have missed an edit) counts for `affected`, `proof`, `screen`
+and `flows`. A pass older than a day is not used (`VET_CACHE_HOURS`), since a screen that doesn't
+pin the clock draws the time of day. `--no-cache` (or `VET_NO_CACHE=1`) runs everything and keeps
+the new passes. The cache lives in `.vet/cache` (`VET_CACHE_DIR` moves it); deleting it is always
+safe. A file's hash is reused while its size, mtime, ctime and inode match (as git's index does).
+
+When nothing has to run, vet starts no web server and no browser. Jobs that do run start longest
+first, by their last run's time, so a long flow doesn't run alone at the end.
 
 ## Where the app ships
 

@@ -1,14 +1,16 @@
 // One browser for a whole run; a fresh context (its own storage) for every screen and flow.
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { chromium, type Browser, type BrowserContext, type Locator, type Page } from 'playwright-core';
+// Playwright loads only when a browser is needed: it takes about 0.3 s to import, longer than a run
+// whose checks are all cached.
+import type { Browser, BrowserContext, Locator, Page } from 'playwright-core';
 
 import type { Loaded } from './config';
 import type { Step, Target } from './steps';
 
 let browser: Promise<Browser> | undefined;
 
-function executable(): string | undefined {
+function executable(chromium: typeof import('playwright-core').chromium): string | undefined {
   if (process.env.VET_CHROME) return process.env.VET_CHROME;
   try {
     return chromium.executablePath();
@@ -17,7 +19,8 @@ function executable(): string | undefined {
   }
 }
 
-export const launch = () => (browser ??= chromium.launch({ executablePath: executable(), args: ['--no-sandbox'] }));
+export const launch = () =>
+  (browser ??= import('playwright-core').then(({ chromium }) => chromium.launch({ executablePath: executable(chromium), args: ['--no-sandbox'] })));
 export async function close() {
   if (browser) await (await browser).close();
   browser = undefined;
@@ -29,6 +32,38 @@ export interface Session {
   /** Console errors and uncaught exceptions seen so far. */
   errors: string[];
   shots: string[];
+  /**
+   * Every module the app's bundle held, by Metro's name for it (read from the page before each
+   * navigation and at the end): what the result cache keys this job on. null once vet couldn't
+   * read them (no dev registry, as in a production bundle).
+   */
+  modules: Set<string> | null;
+}
+
+/** Adds the modules the page's bundle registered (Metro dev: `__r.getModules()`) to the session's. */
+export async function collect(s: Session): Promise<void> {
+  if (s.modules === null) return;
+  const names = await s.page
+    .evaluate(() => {
+      const r = (globalThis as unknown as { __r?: { getModules?: () => unknown } }).__r;
+      const m = r?.getModules?.() as Map<unknown, { verboseName?: string }> | Record<string, { verboseName?: string }> | undefined;
+      if (!m) return null;
+      const out: string[] = [];
+      for (const v of m instanceof Map ? m.values() : Object.values(m)) {
+        if (!v) continue;
+        if (typeof v.verboseName !== 'string') return null;
+        out.push(v.verboseName);
+      }
+      return out;
+    })
+    .catch(() => undefined);
+  // undefined: no page to ask (it was navigating, or the app never loaded): keep what was seen.
+  if (names === undefined) return;
+  if (names === null || names.length === 0) {
+    s.modules = null;
+    return;
+  }
+  for (const n of names) s.modules.add(n);
 }
 
 export async function open(cfg: Loaded, url: string): Promise<Session> {
@@ -41,7 +76,7 @@ export async function open(cfg: Loaded, url: string): Promise<Session> {
     if (m.type() === 'error') errors.push(m.text());
   });
   page.setDefaultTimeout(8000);
-  const s: Session = { context, page, errors, shots: [] };
+  const s: Session = { context, page, errors, shots: [], modules: new Set() };
   (s as Session & { base: string }).base = url;
   return s;
 }
@@ -84,6 +119,7 @@ export async function run(cfg: Loaded, s: Session, step: Step): Promise<void> {
   const base = (s as Session & { base: string }).base;
   switch (step.kind) {
     case 'open':
+      if (page.url() !== 'about:blank') await collect(s);
       await page.goto(base + step.route, { waitUntil: 'load', timeout: 60_000 });
       await ready(page);
       return;
@@ -174,6 +210,7 @@ export async function run(cfg: Loaded, s: Session, step: Step): Promise<void> {
       // let it settle, then retry once.
       await page.waitForLoadState('load');
       await settle(page);
+      await collect(s);
       await page.reload({ waitUntil: 'load' }).catch(async () => {
         await page.waitForTimeout(250);
         await page.reload({ waitUntil: 'load' });

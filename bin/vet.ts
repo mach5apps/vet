@@ -9,7 +9,8 @@ import { loadConfig, shipsWeb, type Loaded } from '../src/config';
 import { init } from '../src/init';
 import { defaultBase } from '../src/git';
 import { flowFiles, planFromGit, testFiles, type Plan } from '../src/plan';
-import { command, line, report, runAll, type Job, type Result } from '../src/run';
+import { Cache, type Trust } from '../src/cache';
+import { command, line, modulesOf, report, runAll, type Job, type Result } from '../src/run';
 import { flowJob, screenJob } from '../src/screens';
 import { ensureServer, stop, stopServer } from '../src/server';
 import { parseFlow, parseStep } from '../src/steps';
@@ -41,7 +42,8 @@ const HELP = `vet: check what a change touches, prove it on the real UI, gate be
   vet server [start|stop]       the warm web dev server vet reuses between runs
   vet note "<what happened>"    log tooling friction to .vet/notes.md
 
-Options: --dry-run (init: say what would change), --json (machine output), --app <dir>, --base <ref> (default origin/main), -j <n>.
+Options: --dry-run (init: say what would change), --json (machine output), --app <dir>, --base <ref> (default origin/main), -j <n>,
+         --no-cache (run every check, even one whose inputs match an earlier pass).
 device:  --record (write screenshot baselines), --release (a release build: no dev server),
          --device <id> (an adb serial or simulator UDID, when more than one is up),
          --no-boot (Android: don't boot an AVD when no device is up).
@@ -70,6 +72,7 @@ const { values: opts, positionals } = parseArgs({
     preview: { type: 'boolean' },
     'no-preview': { type: 'boolean' },
     'dry-run': { type: 'boolean' },
+    'no-cache': { type: 'boolean' },
     j: { type: 'string', short: 'j' },
     help: { type: 'boolean', short: 'h' },
   },
@@ -81,19 +84,36 @@ const say = (s: string) => {
 };
 const limit = opts.j ? Number(opts.j) : undefined;
 
+// Each check carries its cache key (cache.ts): the content hash of everything it reads.
+let cache: Cache | undefined;
+const keys = new Map<string, string>();
+const cacheOf = (cfg: Loaded) => (cache ??= new Cache(cfg, !opts['no-cache']));
+/** TypeScript, JavaScript and JSON: what a type checker or linter reads (bun.lock pins node_modules). */
+const CODE = /\.(c|m)?(t|j)sx?$|\.json$|\.jsonc$|(^|\/)bun\.lock$/;
+
+function keyed(cfg: Loaded, job: Job, key: string): Job {
+  keys.set(job.name, key);
+  return { ...job, est: cacheOf(cfg).time(job.name) };
+}
 function typecheckJob(cfg: Loaded): Job[] {
-  return cfg.typecheck ? [command('typecheck', cfg.appDir, cfg.typecheck)] : [];
+  return cfg.typecheck ? [keyed(cfg, command('typecheck', cfg.appDir, cfg.typecheck), cacheOf(cfg).commandKey(cfg.typecheck, CODE))] : [];
 }
 function lintJob(cfg: Loaded, files?: string[]): Job[] {
   if (!cfg.lint) return [];
-  if (!files) return [command('lint', cfg.appDir, [...cfg.lint.command, ...(cfg.lint.all ?? ['.'])])];
+  const job = (name: string, argv: string[]) => keyed(cfg, command(name, cfg.appDir, argv), cacheOf(cfg).commandKey(argv, CODE));
+  if (!files) return [job('lint', [...cfg.lint.command, ...(cfg.lint.all ?? ['.'])])];
   const src = files.filter((f) => f.startsWith(`${cfg.appDir}/`) && /\.(tsx?|jsx?|json)$/.test(f) && existsSync(f)).map((f) => relative(cfg.appDir, f));
-  return src.length === 0 ? [] : [command(`lint (${src.length} files)`, cfg.appDir, [...cfg.lint.command, ...src])];
+  return src.length === 0 ? [] : [job(`lint (${src.length} files)`, [...cfg.lint.command, ...src])];
 }
 function testJob(cfg: Loaded, files: string[]): Job[] {
   if (!cfg.tests || files.length === 0) return [];
-  return [command(`tests (${files.length} files)`, cfg.appDir, [...cfg.tests.command, ...files.map((f) => (f.startsWith('/') ? f : `./${f}`))])];
+  // Tests can read any file, so they're keyed on every file git sees in the app.
+  const argv = [...cfg.tests.command, ...files.map((f) => (f.startsWith('/') ? relative(cfg.appDir, f).replace(/^(?!\.)/, './') : `./${f}`))];
+  return [keyed(cfg, command(`tests (${files.length} files)`, cfg.appDir, argv), cacheOf(cfg).commandKey(argv))];
 }
+
+/** How the server the browser jobs used came up: fresh for this run, or warm from an earlier one. */
+let trust: Trust = 'warm';
 
 async function browserJobs(cfg: Loaded, screens: string[], flows: string[], fresh = false): Promise<Job[]> {
   if (screens.length + flows.length === 0) return [];
@@ -102,32 +122,72 @@ async function browserJobs(cfg: Loaded, screens: string[], flows: string[], fres
     const what = [screens.length && `${screens.length} screen(s)`, flows.length && `${flows.length} flow(s)`].filter(Boolean).join(' and ');
     return [{ name: 'screens and flows', run: async () => ({ ok: true, findings: [], skipped: `${what}: no web preview (preview: false); run them with vet device ios|android` }) }];
   }
-  const { url, warm } = await ensureServer(cfg, say, { fresh });
-  if (!warm) say('web server up');
   const all = flowFiles(cfg);
+  for (const n of screens) if (!cfg.screens[n]) throw new Error(`No screen "${n}". Screens: ${Object.keys(cfg.screens).join(', ')}`);
+  for (const n of flows) if (!all[n]) throw new Error(`No flow "${n}". Flows: ${Object.keys(all).join(', ')}`);
+  // The server starts when the first job that isn't cached asks for it: a run that's all cached needs none.
+  let up: Promise<string> | undefined;
+  const url = () =>
+    (up ??= ensureServer(cfg, say, { fresh }).then(({ url, warm }) => {
+      if (!warm) say('web server up');
+      trust = warm ? 'warm' : 'fresh';
+      return url;
+    }));
+  const c = cacheOf(cfg);
   return [
-    ...screens.map((n) => {
-      if (!cfg.screens[n]) throw new Error(`No screen "${n}". Screens: ${Object.keys(cfg.screens).join(', ')}`);
-      return screenJob(cfg, url, n, cfg.screens[n]);
-    }),
-    ...flows.map((n) => {
-      if (!all[n]) throw new Error(`No flow "${n}". Flows: ${Object.keys(all).join(', ')}`);
-      return flowJob(cfg, url, n, all[n]);
-    }),
+    ...screens.map((n) => keyed(cfg, screenJob(cfg, url, n, cfg.screens[n]), c.browserKey({ screen: n, ...cfg.screens[n] }, 'dev'))),
+    ...flows.map((n) => keyed(cfg, flowJob(cfg, url, n, all[n]), c.browserKey({ flow: n, text: all[n] }, 'dev'))),
   ];
+}
+
+/** A job whose key matches an earlier pass returns that pass (and its screenshots) instead of running. */
+function fromCache(cfg: Loaded, list: Job[], fresh: boolean): Job[] {
+  const c = cacheOf(cfg);
+  return list.map((job) => {
+    const key = keys.get(job.name);
+    const hit = key ? c.get(job.name, key, { fresh }) : undefined;
+    if (!hit) return job;
+    return { name: job.name, est: 0, run: async () => ({ ok: true, findings: hit.result.findings, output: hit.result.output, shots: c.restoreShots(hit), cached: { at: hit.at, ms: hit.ms } }) };
+  });
+}
+
+/** Keeps each clean pass that ran (not cached, not flaky) for the next run, and every job's time. */
+function remember(cfg: Loaded, results: Result[], browser: Set<string>) {
+  const c = cacheOf(cfg);
+  // The files as they are now, after the checks ran: one edited meanwhile keeps its checks out.
+  c.refresh();
+  for (const r of results) {
+    if (r.cached) continue;
+    c.noteTime(r.name, r.ms);
+    const key = keys.get(r.name);
+    if (!key) continue;
+    if (browser.has(r.name)) c.put(r.name, key, r, { trust, modules: modulesOf.get(r) ?? undefined });
+    else c.put(r.name, key, r);
+  }
+  c.save();
 }
 
 /**
  * Commands first (they need no server), browser jobs beside them. A browser job that fails gets one
  * more run alone (see runAll): load on a small machine shouldn't fail a gate, but a flake is shown.
+ * `fresh` (gate): only cached passes seen on a fresh server count.
  */
-async function execute(cfg: Loaded, commands: Job[], browser: () => Promise<Job[]>): Promise<Result[]> {
+async function execute(cfg: Loaded, commands: Job[], browser: () => Promise<Job[]>, fresh = false): Promise<Result[]> {
   const onDone = (r: Result) => say(line(r));
-  const cmd = runAll(cfg, commands, { limit: commands.length || 1, onDone });
-  const web = browser().then((b) => runAll(cfg, b, { limit, retry: true, onDone }));
-  const results = [...(await cmd), ...(await web)];
-  await close();
-  return results;
+  const cmds = fromCache(cfg, commands, fresh);
+  const cmd = runAll(cfg, cmds, { limit: cmds.length || 1, onDone });
+  const names = new Set<string>();
+  const web = browser().then((b) => {
+    for (const j of b) names.add(j.name);
+    return runAll(cfg, fromCache(cfg, b, fresh), { limit, retry: true, onDone });
+  });
+  try {
+    const results = [...(await cmd), ...(await web)];
+    remember(cfg, results, names);
+    return results;
+  } finally {
+    await close();
+  }
 }
 
 function describe(cfg: Loaded, plan: Plan) {
@@ -278,7 +338,7 @@ async function main(): Promise<number> {
       if (stop !== undefined) return stop;
       dropBuildInfo(cfg);
       const results = await execute(cfg, [...typecheckJob(cfg), ...lintJob(cfg), ...testJob(cfg, testFiles(cfg))], () =>
-        browserJobs(cfg, Object.keys(cfg.screens), Object.keys(flowFiles(cfg)), true));
+        browserJobs(cfg, Object.keys(cfg.screens), Object.keys(flowFiles(cfg)), true), true);
       return report(cfg, 'gate', results, started, !!opts.json);
     }
     case 'proof': {
@@ -298,7 +358,7 @@ async function main(): Promise<number> {
         ...(shots.length && !shipsWeb(cfg) ? ["Screens and flows ran in vet's web preview of the phone app (it ships on iOS and Android); native-only UI needs `vet device`.", ''] : []),
         '| Check | Result | Time | Why it ran |',
         '| --- | --- | --- | --- |',
-        ...results.map((r) => `| ${r.name} | ${r.ok ? (r.flaky ? `pass (**flaky**: ${r.flaky.replace(/\|/g, '/')})` : 'pass') : `**fail** (${r.failing})`} | ${(r.ms / 1000).toFixed(1)} s | ${info.reasons[r.name] ?? (r.name === 'typecheck' ? 'source changed' : '')} |`),
+        ...results.map((r) => `| ${r.name} | ${r.cached ? `pass (cached: the same inputs passed ${new Date(r.cached.at).toISOString().slice(0, 16)}Z)` : r.ok ? (r.flaky ? `pass (**flaky**: ${r.flaky.replace(/\|/g, '/')})` : 'pass') : `**fail** (${r.failing})`} | ${((r.cached?.ms ?? r.ms) / 1000).toFixed(1)} s | ${info.reasons[r.name] ?? (r.name === 'typecheck' ? 'source changed' : '')} |`),
         '',
         shots.length ? `Screenshots (look at each before you claim the change works): ${shots.map((s) => basename(s)).join(', ')}` : 'No screens affected.',
         '',
