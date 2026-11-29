@@ -24,12 +24,25 @@ The app's `bun.lock` pins the `main` commit it installed, so `bun install` (and
 `--frozen-lockfile`) keeps that commit. To take newer vet commits, run
 `bun update @mach5apps/vet` in the app, run its `vet gate`, and commit `bun.lock`.
 
-Add a `vet.config.ts` beside the app's `package.json` (Driftlight's: `vet.config.ts` at the repo root):
+Then, from the app's directory, set it up and say where it ships:
+
+```sh
+bunx vet init             # iOS and Android (the default): a phone app
+bunx vet init --web       # it ships on the web too
+```
+
+`vet init` writes a starter `vet.config.ts` from what the app has (its source folder, tsconfig
+aliases, Biome, tests, a home screen), adds a `vet` script and ignores `.vet/`. Run on an app that
+has a config, it changes only the choice. It never asks: the flags decide, so an agent can run it,
+and without one it keeps the app's choice. See [Where the app ships](#where-the-app-ships).
+
+A `vet.config.ts` sits beside the app's `package.json` (Driftlight's: `vet.config.ts` at the repo root):
 
 ```ts
 import { defineConfig } from '@mach5apps/vet';
 
 export default defineConfig({
+  platforms: ['ios', 'android'],
   sources: ['src'],
   aliases: { '@/': 'src/' },
   typecheck: ['bunx', 'tsc', '--noEmit'],
@@ -47,6 +60,7 @@ use `bun run vet <verb>`.
 
 | Verb | What it does |
 | --- | --- |
+| `vet init [--web \| --no-web] [--no-preview]` | Set the app up for vet, and record where it ships (`--dry-run` says what would change) |
 | `vet plan` | What `affected` would run, and why, without running it |
 | `vet affected` | Type check, plus the tests, screens and flows the change reaches (diff against `origin/main`) |
 | `vet screen <name>... \| --all` | Open screens, screenshot them, check them |
@@ -57,9 +71,12 @@ use `bun run vet <verb>`.
 | `vet device build ios\|android` | Build and install the dev build, and record its native fingerprint |
 | `vet test [<file>...]` | Unit and property tests |
 | `vet proof` | `affected`, then `.vet/proof/proof.md` and screenshots for the PR |
-| `vet gate` | Everything, from cold (fresh web server or a fresh `web.build`, no `.vet/*tsbuildinfo`); run before a PR is ready |
+| `vet gate` | Everything, from cold (fresh web server or a fresh `web.build`, no `.vet/*tsbuildinfo`), except passes whose inputs are unchanged; run before a PR is ready |
 | `vet server [stop]` | The warm web server vet reuses (`stop` stops the device server too, after closing the app on the device) |
 | `vet note "<text>"` | Log tooling friction to `.vet/notes.md` |
+
+Every verb that runs checks takes `--no-cache`: run them all, even those whose inputs match an
+earlier pass (see [Cached passes](#cached-passes)).
 
 `affected`, `proof` and `gate` first check the app for merge conflicts: a file git still holds as
 unmerged, or a line starting with `<<<<<<< ` or `>>>>>>> ` in any tracked or untracked text file
@@ -73,6 +90,68 @@ memory, since each loads the whole app (`-j <n>` overrides). A screen or flow th
 more, alone, after the rest. If it passes then, it passes as **flaky**: a `~` line, a count after
 PASS, `flaky` in `--json`, "pass (flaky)" in the proof. Fix flaky ones: load or a race in the flow
 or the app made it fail. One that fails twice fails.
+
+## Cached passes
+
+A check that passed is not run again while everything it read is the same: it shows as
+`✓ <name> cached (same inputs passed 4 min ago, in 2.3s)`, its screenshots are put back in
+`.vet/shots`, and PASS says how many ran and how many were cached. On Driftlight (4 cores) a
+`gate` with nothing changed takes 0.25 s instead of about 2 minutes, and `affected` run again on the
+same branch 0.5 s instead of 20 s. What each check is keyed on, all by content hash:
+
+- **Type check and lint**: every TypeScript, JavaScript and JSON file git sees in the app, and the lockfile.
+- **Tests**: every file git sees in the app (a test can read any of them).
+- **A screen or flow**: the exact files its bundle held. After each job vet reads the page's module
+  registry (Metro's `__r.getModules()` in the dev bundle: every module it was served, the app's and
+  node_modules', not only the ones that ran), and keeps them with their hashes, like a compiler's
+  depfile. Also in the key: the job's own steps or flow text, which files exist under `sources` (a
+  route added or removed), the `global` files with `.env*`, `babel.config.js` and `patches/`, the
+  web server's command and env, `EXPO_PUBLIC_*`, the viewport, `platforms` and `allow`, vet's own
+  source, Playwright's version and the browser. Where vet can't read the registry (a production
+  bundle), the job is keyed on every file git sees in the app.
+
+Expo Router loads every route, so a change to any app source reruns every screen and flow; a change
+to a test, a flow, a doc or a screenshot reruns only what reads it. Each check keeps its last 4
+passes, so undoing an edit finds its pass again.
+
+What it never does: keep a failure, a flaky pass (one that needed its retry), or a pass whose files
+changed while it ran (each file is hashed as the run starts and again when the check passes).
+`gate` takes only passes seen on a web server started fresh for their run, as its own is; a pass
+on a warm server (its watcher could have missed an edit) counts for `affected`, `proof`, `screen`
+and `flows`. A pass older than a day is not used (`VET_CACHE_HOURS`), since a screen that doesn't
+pin the clock draws the time of day. `--no-cache` (or `VET_NO_CACHE=1`) runs everything and keeps
+the new passes. The cache lives in `.vet/cache` (`VET_CACHE_DIR` moves it); deleting it is always
+safe. A file's hash is reused while its size, mtime, ctime and inode match (as git's index does).
+
+When nothing has to run, vet starts no web server and no browser. Jobs that do run start longest
+first, by their last run's time, so a long flow doesn't run alone at the end.
+
+## Where the app ships
+
+Every screenshot and flow `affected`, `proof` and `gate` run is taken on the **web**: the app's
+Expo web dev server, in a phone-sized headless Chromium. That's a preview of the phone app, not a
+check of a website: the same React Native code, drawn by react-native-web. It's the only UI check
+that runs in seconds, and the only one a Linux cloud container can run at all (no simulator, no
+emulator without KVM). Native UI (tabs, sheets, SwiftUI and Compose controls, the keyboard) shows
+only in `vet device`, minutes per run.
+
+So the choice is about the product, not the preview. `platforms` in `vet.config.ts`:
+
+| | `platforms` | The browser | Browser-only findings |
+| --- | --- | --- | --- |
+| A phone app (default) | `['ios', 'android']` | vet's preview; proof says so | listed, not failing |
+| Ships on the web too (`--web`) | `['ios', 'android', 'web']` | a shipped platform | fail, as any finding |
+| No preview (`--no-preview`) | `['ios', 'android']`, `preview: false` | none | — |
+
+Browser-only findings are the ones nobody meets on a phone: a scrolling box a keyboard can't focus,
+the HTML document's language or frames. Everything else (contrast, labels, text cut off or off
+screen, console errors) counts either way: it's the same on the phone.
+
+**Keep the preview for a phone app.** Expo serves the web only when `app.json`'s `platforms` lists
+`web` (or has no list), so `vet init` keeps `web` there while the preview is on. Dropping it is
+what `--no-preview` does: Expo then won't build for the web at all, and `affected`, `proof` and
+`gate` check types, lint and tests, with one `-` line naming the screens and flows to run with
+`vet device`. Choose it only for an app whose code can't draw on the web.
 
 ## The prebuilt web bundle
 

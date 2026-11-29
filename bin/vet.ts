@@ -6,10 +6,12 @@ import { parseArgs } from 'node:util';
 
 import { close, open, run } from '../src/browser';
 import { buildWeb, serveBuilt, type Served } from '../src/built';
-import { loadConfig, type Loaded } from '../src/config';
+import { loadConfig, shipsWeb, type Loaded } from '../src/config';
+import { init } from '../src/init';
 import { defaultBase } from '../src/git';
 import { flowFiles, planFromGit, testFiles, type Plan } from '../src/plan';
-import { command, line, report, runAll, type Job, type Result } from '../src/run';
+import { Cache, type Trust } from '../src/cache';
+import { command, line, modulesOf, report, runAll, type Job, type Result } from '../src/run';
 import { flowJob, screenJob } from '../src/screens';
 import { ensureServer, stop, stopServer } from '../src/server';
 import { parseFlow, parseStep } from '../src/steps';
@@ -21,6 +23,10 @@ import { describeConflicts, findConflicts } from '../src/conflicts';
 
 const HELP = `vet: check what a change touches, prove it on the real UI, gate before merge.
 
+  vet init [--web | --no-web] [--no-preview]
+                                set the app up for vet, and say where it ships: iOS and Android
+                                (--no-web, the default) or the web too (--web). --no-preview runs
+                                no browser: screens and flows only on a device
   vet affected [--base <ref>]   lint, types, and the tests, screens and flows the change reaches
   vet plan [--base <ref>]       say what 'affected' would run, and why, without running it
   vet screen <name>... | --all  open screens, screenshot them, check layout and accessibility
@@ -37,8 +43,9 @@ const HELP = `vet: check what a change touches, prove it on the real UI, gate be
   vet server [start|stop]       the warm web dev server vet reuses between runs
   vet note "<what happened>"    log tooling friction to .vet/notes.md
 
-Options: --json (machine output), --app <dir>, --base <ref> (default origin/main), -j <n>,
-         --built (affected, screen, flows: check the prebuilt web bundle, as gate and proof do).
+Options: --dry-run (init: say what would change), --json (machine output), --app <dir>, --base <ref> (default origin/main), -j <n>,
+         --built (affected, screen, flows: check the prebuilt web bundle, as gate and proof do),
+         --no-cache (run every check, even one whose inputs match an earlier pass).
 device:  --record (write screenshot baselines), --release (a release build: no dev server),
          --device <id> (an adb serial or simulator UDID, when more than one is up),
          --no-boot (Android: don't boot an AVD when no device is up),
@@ -65,6 +72,12 @@ const { values: opts, positionals } = parseArgs({
     release: { type: 'boolean' },
     device: { type: 'string' },
     'no-boot': { type: 'boolean' },
+    web: { type: 'boolean' },
+    'no-web': { type: 'boolean' },
+    preview: { type: 'boolean' },
+    'no-preview': { type: 'boolean' },
+    'dry-run': { type: 'boolean' },
+    'no-cache': { type: 'boolean' },
     j: { type: 'string', short: 'j' },
     help: { type: 'boolean', short: 'h' },
   },
@@ -76,18 +89,32 @@ const say = (s: string) => {
 };
 const limit = opts.j ? Number(opts.j) : undefined;
 
+// Each check carries its cache key (cache.ts): the content hash of everything it reads.
+let cache: Cache | undefined;
+const keys = new Map<string, string>();
+const cacheOf = (cfg: Loaded) => (cache ??= new Cache(cfg, !opts['no-cache']));
+/** TypeScript, JavaScript and JSON: what a type checker or linter reads (bun.lock pins node_modules). */
+const CODE = /\.(c|m)?(t|j)sx?$|\.json$|\.jsonc$|(^|\/)bun\.lock$/;
+
+function keyed(cfg: Loaded, job: Job, key: string): Job {
+  keys.set(job.name, key);
+  return { ...job, est: cacheOf(cfg).time(job.name) };
+}
 function typecheckJob(cfg: Loaded): Job[] {
-  return cfg.typecheck ? [command('typecheck', cfg.appDir, cfg.typecheck)] : [];
+  return cfg.typecheck ? [keyed(cfg, command('typecheck', cfg.appDir, cfg.typecheck), cacheOf(cfg).commandKey(cfg.typecheck, CODE))] : [];
 }
 function lintJob(cfg: Loaded, files?: string[]): Job[] {
   if (!cfg.lint) return [];
-  if (!files) return [command('lint', cfg.appDir, [...cfg.lint.command, ...(cfg.lint.all ?? ['.'])])];
+  const job = (name: string, argv: string[]) => keyed(cfg, command(name, cfg.appDir, argv), cacheOf(cfg).commandKey(argv, CODE));
+  if (!files) return [job('lint', [...cfg.lint.command, ...(cfg.lint.all ?? ['.'])])];
   const src = files.filter((f) => f.startsWith(`${cfg.appDir}/`) && /\.(tsx?|jsx?|json)$/.test(f) && existsSync(f)).map((f) => relative(cfg.appDir, f));
-  return src.length === 0 ? [] : [command(`lint (${src.length} files)`, cfg.appDir, [...cfg.lint.command, ...src])];
+  return src.length === 0 ? [] : [job(`lint (${src.length} files)`, [...cfg.lint.command, ...src])];
 }
 function testJob(cfg: Loaded, files: string[]): Job[] {
   if (!cfg.tests || files.length === 0) return [];
-  return [command(`tests (${files.length} files)`, cfg.appDir, [...cfg.tests.command, ...files.map((f) => (f.startsWith('/') ? f : `./${f}`))])];
+  // Tests can read any file, so they're keyed on every file git sees in the app.
+  const argv = [...cfg.tests.command, ...files.map((f) => (f.startsWith('/') ? relative(cfg.appDir, f).replace(/^(?!\.)/, './') : `./${f}`))];
+  return [keyed(cfg, command(`tests (${files.length} files)`, cfg.appDir, argv), cacheOf(cfg).commandKey(argv))];
 }
 
 /** How browser jobs reach the app: the warm dev server, a fresh one (gate without a build), or the prebuilt bundle. */
@@ -95,50 +122,117 @@ type Serve = 'warm' | 'fresh' | 'built';
 /** Results that came before the browser jobs (the web build), and the built bundle's server. */
 let before: Result[] = [];
 let served: Served | undefined;
+/** How the server the browser jobs used came up: fresh for this run (a new build counts), or warm from an earlier one. */
+let trust: Trust = 'warm';
 
+/** The app's address for `serve`; undefined when the web build failed (its result says why). */
 async function appUrl(cfg: Loaded, serve: Serve): Promise<string | undefined> {
   if (serve === 'built') {
     const b = await buildWeb(cfg);
     before.push(b);
     say(line(b));
     if (!b.ok) return undefined;
-    served = serveBuilt(join(cfg.appDir, cfg.web.build!.dir));
+    served = serveBuilt(join(cfg.appDir, cfg.web!.build!.dir));
+    trust = 'fresh';
     return served.url;
   }
   const { url, warm } = await ensureServer(cfg, say, { fresh: serve === 'fresh' });
   if (!warm) say('web server up');
+  trust = warm ? 'warm' : 'fresh';
   return url;
 }
 
 /** `built` when the config has a web build and the verb (or --built) asks for it. */
 const serveFor = (cfg: Loaded, wantBuilt: boolean, otherwise: Serve): Serve => {
-  if ((wantBuilt || opts.built) && cfg.web.build) return 'built';
+  if ((wantBuilt || opts.built) && cfg.web?.build) return 'built';
   if (opts.built) throw new Error('--built needs web.build in the config');
   return otherwise;
 };
 
+/** Thrown by a job whose built bundle never came: it is reported as not run, not as failing. */
+class NoBuild extends Error {}
+
 async function browserJobs(cfg: Loaded, screens: string[], flows: string[], serve: Serve = 'warm'): Promise<Job[]> {
   if (screens.length + flows.length === 0) return [];
+  if (!cfg.preview) {
+    // No browser for this app: say what didn't run here, and where it does.
+    const what = [screens.length && `${screens.length} screen(s)`, flows.length && `${flows.length} flow(s)`].filter(Boolean).join(' and ');
+    return [{ name: 'screens and flows', run: async () => ({ ok: true, findings: [], skipped: `${what}: no web preview (preview: false); run them with vet device ios|android` }) }];
+  }
   const all = flowFiles(cfg);
   for (const n of screens) if (!cfg.screens[n]) throw new Error(`No screen "${n}". Screens: ${Object.keys(cfg.screens).join(', ')}`);
   for (const n of flows) if (!all[n]) throw new Error(`No flow "${n}". Flows: ${Object.keys(all).join(', ')}`);
-  const url = await appUrl(cfg, serve);
-  // A failed build is its own failing result; the screens and flows it would have served don't run.
-  if (!url) return [];
-  return [...screens.map((n) => screenJob(cfg, url, n, cfg.screens[n])), ...flows.map((n) => flowJob(cfg, url, n, all[n]))];
+  // The server (or the build) starts when the first job that isn't cached asks for it: a run that's
+  // all cached needs neither.
+  let up: Promise<string | undefined> | undefined;
+  const url = async () => {
+    up ??= appUrl(cfg, serve);
+    const u = await up;
+    if (!u) throw new NoBuild('the web build failed (see "web build"), so this did not run');
+    return u;
+  };
+  // A pass on the built bundle and one on the dev server are different passes.
+  const kind = serve === 'built' ? `built:${JSON.stringify(cfg.web?.build)}` : 'dev';
+  const c = cacheOf(cfg);
+  const guard = (job: Job): Job => ({
+    ...job,
+    run: () => job.run().catch((e) => {
+      if (e instanceof NoBuild) return { ok: true, findings: [], skipped: e.message };
+      throw e;
+    }),
+  });
+  return [
+    ...screens.map((n) => keyed(cfg, guard(screenJob(cfg, url, n, cfg.screens[n])), c.browserKey({ screen: n, ...cfg.screens[n] }, kind))),
+    ...flows.map((n) => keyed(cfg, guard(flowJob(cfg, url, n, all[n])), c.browserKey({ flow: n, text: all[n] }, kind))),
+  ];
+}
+
+/** A job whose key matches an earlier pass returns that pass (and its screenshots) instead of running. */
+function fromCache(cfg: Loaded, list: Job[], fresh: boolean): Job[] {
+  const c = cacheOf(cfg);
+  return list.map((job) => {
+    const key = keys.get(job.name);
+    const hit = key ? c.get(job.name, key, { fresh }) : undefined;
+    if (!hit) return job;
+    return { name: job.name, est: 0, run: async () => ({ ok: true, findings: hit.result.findings, output: hit.result.output, shots: c.restoreShots(hit), cached: { at: hit.at, ms: hit.ms } }) };
+  });
+}
+
+/** Keeps each clean pass that ran (not cached, not flaky) for the next run, and every job's time. */
+function remember(cfg: Loaded, results: Result[], browser: Set<string>) {
+  const c = cacheOf(cfg);
+  // The files as they are now, after the checks ran: one edited meanwhile keeps its checks out.
+  c.refresh();
+  for (const r of results) {
+    if (r.cached) continue;
+    c.noteTime(r.name, r.ms);
+    const key = keys.get(r.name);
+    if (!key) continue;
+    if (browser.has(r.name)) c.put(r.name, key, r, { trust, modules: modulesOf.get(r) ?? undefined });
+    else c.put(r.name, key, r);
+  }
+  c.save();
 }
 
 /**
  * Commands first (they need no server), browser jobs beside them. A browser job that fails gets one
  * more run alone (see runAll): load on a small machine shouldn't fail a gate, but a flake is shown.
+ * `fresh` (gate): only cached passes seen on a fresh server count.
  */
-async function execute(cfg: Loaded, commands: Job[], browser: () => Promise<Job[]>): Promise<Result[]> {
+async function execute(cfg: Loaded, commands: Job[], browser: () => Promise<Job[]>, fresh = false): Promise<Result[]> {
   const onDone = (r: Result) => say(line(r));
-  const cmd = runAll(cfg, commands, { limit: commands.length || 1, onDone });
-  const web = browser().then((b) => runAll(cfg, b, { limit, retry: true, onDone }));
+  const cmds = fromCache(cfg, commands, fresh);
+  const cmd = runAll(cfg, cmds, { limit: cmds.length || 1, onDone });
+  const names = new Set<string>();
+  const web = browser().then((b) => {
+    for (const j of b) names.add(j.name);
+    return runAll(cfg, fromCache(cfg, b, fresh), { limit, retry: true, onDone });
+  });
   try {
     const [c, w] = [await cmd, await web];
-    return [...c, ...before, ...w];
+    const results = [...c, ...before, ...w];
+    remember(cfg, results, names);
+    return results;
   } finally {
     before = [];
     served?.stop();
@@ -189,6 +283,18 @@ function driverOpt(): 'maestro' | 'agemu' | undefined {
 async function main(): Promise<number> {
   if (opts.help || verb === 'help') {
     console.log(HELP);
+    return 0;
+  }
+  if (verb === 'init') {
+    const pick = (yes?: boolean, no?: boolean) => (yes ? true : no ? false : undefined);
+    if (opts.web && opts['no-web']) throw new Error('Pick one: --web or --no-web.');
+    const r = init(join(process.cwd(), opts.app ?? '.'), { web: pick(opts.web, opts['no-web']), preview: pick(opts.preview, opts['no-preview']) }, !!opts['dry-run']);
+    if (opts.json) console.log(JSON.stringify(r, null, 2));
+    else {
+      for (const c of r.changes) console.log(`  ${opts['dry-run'] ? 'would have ' : ''}${c}`);
+      if (r.changes.length === 0) console.log('  nothing to change');
+      console.log(`\nplatforms: ${r.platforms.join(', ')}${r.preview ? '' : ' (no web preview)'}\n${r.notes.join('\n')}`);
+    }
     return 0;
   }
   const cfg = await loadConfig(process.cwd(), opts.app);
@@ -252,6 +358,7 @@ async function main(): Promise<number> {
       }
     }
     case 'drive': {
+      if (!cfg.preview) throw new Error('vet drive runs in the web preview, which this app turned off (preview: false). On a device: vet device ios|android <flow>.');
       const { url } = await ensureServer(cfg, say);
       const s = await open(cfg, url);
       const steps = args.map(parseStep);
@@ -269,7 +376,7 @@ async function main(): Promise<number> {
         }
       }
       await run(cfg, s, { kind: 'shot', name: 'drive' });
-      const findings = await checkScreen(s.page, s.errors);
+      const findings = await checkScreen(s.page, s.errors, shipsWeb(cfg));
       const result: Result = {
         name: 'drive', ok: !failed, ms: Date.now() - started, findings,
         failing: findings.filter((f) => f.level === 'error' && !(cfg.allow ?? []).includes(f.rule)).length,
@@ -288,7 +395,7 @@ async function main(): Promise<number> {
       if (stop !== undefined) return stop;
       dropBuildInfo(cfg);
       const results = await execute(cfg, [...typecheckJob(cfg), ...lintJob(cfg), ...testJob(cfg, testFiles(cfg))], () =>
-        browserJobs(cfg, Object.keys(cfg.screens), Object.keys(flowFiles(cfg)), serveFor(cfg, true, 'fresh')));
+        browserJobs(cfg, Object.keys(cfg.screens), Object.keys(flowFiles(cfg)), serveFor(cfg, true, 'fresh')), true);
       return report(cfg, 'gate', results, started, !!opts.json);
     }
     case 'proof': {
@@ -305,9 +412,10 @@ async function main(): Promise<number> {
         '',
         `Changed: ${info.changed.length} file(s). Checked what they reach:`,
         '',
+        ...(shots.length && !shipsWeb(cfg) ? ["Screens and flows ran in vet's web preview of the phone app (it ships on iOS and Android); native-only UI needs `vet device`.", ''] : []),
         '| Check | Result | Time | Why it ran |',
         '| --- | --- | --- | --- |',
-        ...results.map((r) => `| ${r.name} | ${r.ok ? (r.flaky ? `pass (**flaky**: ${r.flaky.replace(/\|/g, '/')})` : 'pass') : `**fail** (${r.failing})`} | ${(r.ms / 1000).toFixed(1)} s | ${info.reasons[r.name] ?? (r.name === 'typecheck' ? 'source changed' : '')} |`),
+        ...results.map((r) => `| ${r.name} | ${r.cached ? `pass (cached: the same inputs passed ${new Date(r.cached.at).toISOString().slice(0, 16)}Z)` : r.ok ? (r.flaky ? `pass (**flaky**: ${r.flaky.replace(/\|/g, '/')})` : 'pass') : `**fail** (${r.failing})`} | ${((r.cached?.ms ?? r.ms) / 1000).toFixed(1)} s | ${info.reasons[r.name] ?? (r.name === 'typecheck' ? 'source changed' : '')} |`),
         '',
         shots.length ? `Screenshots (look at each before you claim the change works): ${shots.map((s) => basename(s)).join(', ')}` : 'No screens affected.',
         '',

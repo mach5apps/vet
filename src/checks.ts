@@ -12,9 +12,25 @@ export interface Finding {
   where?: string;
 }
 
+/**
+ * Rules that judge a browser, not a phone: keyboard focus, and the HTML document around the app.
+ * A phone app (no 'web' in the config's platforms) gets them listed, not failing: nobody meets
+ * them on iOS or Android. An app that ships on the web gets them as usual.
+ */
+export const BROWSER_ONLY = new Set([
+  'scrollable-region-focusable', 'frame-focusable-content', 'frame-title', 'bypass',
+  'meta-viewport', 'meta-refresh', 'html-lang-valid', 'html-xml-lang-mismatch', 'valid-lang', 'server-side-image-map',
+]);
+
+/** Downgrades browser-only findings to notes for an app that doesn't ship on the web. */
+export function forPlatforms(findings: Finding[], web: boolean): Finding[] {
+  if (web) return findings;
+  return findings.map((f) => (BROWSER_ONLY.has(f.rule) && f.level === 'error' ? { ...f, level: 'warn', message: `${f.message} (browser only: this app doesn't ship on the web)` } : f));
+}
+
 const axeSource = () => readFileSync(createRequire(import.meta.url).resolve('axe-core/axe.min.js'), 'utf8');
 
-export async function checkScreen(page: Page, errors: string[]): Promise<Finding[]> {
+export async function checkScreen(page: Page, errors: string[], web = true): Promise<Finding[]> {
   const findings: Finding[] = errors.map((e) => ({ rule: 'console', level: 'error' as const, message: e.slice(0, 300) }));
 
   await page.addScriptTag({ content: axeSource() });
@@ -49,6 +65,18 @@ export async function checkScreen(page: Page, errors: string[]): Promise<Finding
     if (document.scrollingElement && document.scrollingElement.scrollWidth > W + 1) {
       out.push({ rule: 'page-scrolls-sideways', message: `The page is ${document.scrollingElement.scrollWidth}px wide on a ${W}px screen`, where: 'page' });
     }
+    // A row that scrolls sideways (a shelf, a carousel) puts its later items past the edge on
+    // purpose: they're one swipe away, not cut off. Its own box must still be on the screen.
+    const inShelf = (el: Element) => {
+      for (let a = el.parentElement; a; a = a.parentElement) {
+        const ox = getComputedStyle(a).overflowX;
+        if ((ox === 'auto' || ox === 'scroll') && a.scrollWidth > a.clientWidth + 1) {
+          const box = a.getBoundingClientRect();
+          return box.left >= -1 && box.right <= W + 1;
+        }
+      }
+      return false;
+    };
     for (const el of Array.from(document.querySelectorAll('div, span'))) {
       const h = el as HTMLElement;
       if (!h.innerText || h.children.length > 0) continue;
@@ -59,7 +87,7 @@ export async function checkScreen(page: Page, errors: string[]): Promise<Finding
       if (!clamps && (h.scrollWidth > h.clientWidth + 1 || h.scrollHeight > h.clientHeight + 2) && cs.overflow !== 'visible') {
         out.push({ rule: 'text-clipped', message: `"${h.innerText.slice(0, 40)}" does not fit its box`, where: name(h) });
       }
-      if (r.right > W + 1 || r.left < -1) out.push({ rule: 'off-screen', message: `"${h.innerText.slice(0, 40)}" runs off the screen`, where: name(h) });
+      if ((r.right > W + 1 || r.left < -1) && !inShelf(h)) out.push({ rule: 'off-screen', message: `"${h.innerText.slice(0, 40)}" runs off the screen`, where: name(h) });
     }
     for (const el of Array.from(document.querySelectorAll('[role=button],[role=tab],[role=radio],[role=switch],button,a[href]'))) {
       const r = el.getBoundingClientRect();
@@ -69,5 +97,5 @@ export async function checkScreen(page: Page, errors: string[]): Promise<Finding
     return out;
   })) as { rule: string; message: string; where: string }[];
   for (const l of layout) findings.push({ ...l, level: l.rule === 'touch-target' ? 'warn' : 'error' });
-  return findings;
+  return forPlatforms(findings, web);
 }

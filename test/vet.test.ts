@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 import { loadConfig } from '../src/config';
+import { init } from '../src/init';
 import { findConflicts } from '../src/conflicts';
 import { planFor, planFromGit } from '../src/plan';
 import { parseFlow, parseStep } from '../src/steps';
@@ -760,5 +761,116 @@ describe('the iOS build identity vet records with the fingerprint', async () => 
     expect(a).toMatch(/^sha256:[0-9a-f]{32}$/);
     expect(buildIdentity(app('code v1'))).toBe(a);
     expect(buildIdentity(app('code v2'))).not.toBe(a);
+  });
+});
+
+describe('vet init', () => {
+  const bin = resolve(import.meta.dir, '../bin/vet.ts');
+  const app = (files: Record<string, string>) => {
+    const dir = mkdtempSync(join(tmpdir(), 'vet-init-'));
+    for (const [f, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, f)), { recursive: true });
+      writeFileSync(join(dir, f), text);
+    }
+    return dir;
+  };
+  const vet = (dir: string, ...args: string[]) => Bun.spawnSync(['bun', bin, ...args], { cwd: dir, env: { ...process.env, FORCE_COLOR: '0' } });
+  const fresh = () => app({
+    'package.json': '{"name":"x","scripts":{"start":"expo start"}}\n',
+    'app.json': '{"expo":{"name":"X"}}\n',
+    'tsconfig.json': '{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}\n',
+    'biome.json': '{}',
+    'src/app/(tabs)/index.tsx': 'export default () => null;\n',
+    'test/a.test.ts': '',
+  });
+
+  test('a new app becomes a phone app by default, with a config built from what it has', async () => {
+    const dir = fresh();
+    const r = init(dir);
+    expect(r.platforms).toEqual(['ios', 'android']);
+    expect(r.preview).toBe(true);
+    const cfg = readFileSync(join(dir, 'vet.config.ts'), 'utf8');
+    expect(cfg).toContain("platforms: ['ios', 'android'],");
+    expect(cfg).toContain("aliases: { '@/': 'src/' }");
+    expect(cfg).toContain("lint: { command: ['bunx', 'biome'");
+    expect(cfg).toContain("home: { route: '/', file: 'src/app/(tabs)/index.tsx' }");
+    expect(JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).scripts).toEqual({ start: 'expo start', vet: 'vet' });
+    expect(readFileSync(join(dir, '.gitignore'), 'utf8')).toContain('.vet/');
+    // The written config loads, with the choice in it (it imports @mach5apps/vet, so point that here).
+    writeFileSync(join(dir, 'vet.config.ts'), cfg.replace("'@mach5apps/vet'", `'${resolve(import.meta.dir, '../src/config')}'`));
+    const loaded = await loadConfig(dir);
+    expect(loaded.platforms).toEqual(['ios', 'android']);
+    expect(loaded.preview).toBe(true);
+  });
+
+  test('run again it changes nothing; --web and --no-web flip the one line', () => {
+    const dir = fresh();
+    init(dir);
+    expect(init(dir).changes).toEqual([]);
+    const web = init(dir, { web: true });
+    expect(web.platforms).toEqual(['ios', 'android', 'web']);
+    expect(web.changes).toEqual(['updated vet.config.ts: ships on ios, android, web']);
+    // Without a flag, the app's choice stands.
+    expect(init(dir).platforms).toEqual(['ios', 'android', 'web']);
+    init(dir, { web: false });
+    const cfg = readFileSync(join(dir, 'vet.config.ts'), 'utf8');
+    expect(cfg.match(/platforms:/g)?.length).toBe(1);
+    expect(cfg.match(/Where the app ships/g)?.length).toBe(1);
+    expect(cfg).toContain("platforms: ['ios', 'android'],");
+  });
+
+  test("an existing config keeps everything else; app.json gets web back while the preview needs it", () => {
+    const dir = app({
+      'package.json': '{"name":"x","scripts":{"vet":"vet"}}\n',
+      'app.json': '{"expo":{"name":"X","platforms":["ios","android"]}}\n',
+      '.gitignore': 'node_modules\n.vet/\n',
+      'vet.config.ts': "import { defineConfig } from '@mach5apps/vet';\n\nexport default defineConfig({\n  sources: ['src'],\n  web: { command: ['x'], port: 1 },\n  native: { ready: 'x', platforms: ['nested'] },\n});\n",
+    });
+    const r = init(dir);
+    expect(r.changes).toEqual(['updated vet.config.ts: ships on ios, android', 'updated app.json: platforms ["ios","android","web"]']);
+    expect(readFileSync(join(dir, 'vet.config.ts'), 'utf8')).toBe(
+      "import { defineConfig } from '@mach5apps/vet';\n\nexport default defineConfig({\n  // Where the app ships (vet init --web | --no-web). iOS and Android: the browser is vet's preview of the phone app.\n  platforms: ['ios', 'android'],\n  sources: ['src'],\n  web: { command: ['x'], port: 1 },\n  native: { ready: 'x', platforms: ['nested'] },\n});\n",
+    );
+  });
+
+  test('--no-preview turns the browser off and takes the web out of app.json; --web refuses it', () => {
+    const dir = fresh();
+    const r = init(dir, { preview: false });
+    expect(r.preview).toBe(false);
+    expect(readFileSync(join(dir, 'vet.config.ts'), 'utf8')).toContain('  preview: false,\n');
+    expect(readFileSync(join(dir, 'vet.config.ts'), 'utf8')).not.toContain('web: {');
+    expect(JSON.parse(readFileSync(join(dir, 'app.json'), 'utf8')).expo.platforms).toEqual(['ios', 'android']);
+    expect(() => init(dir, { web: true })).toThrow(/don't go together/);
+    // Turned back on, the line goes and app.json serves the web again.
+    init(dir, { preview: true });
+    expect(readFileSync(join(dir, 'vet.config.ts'), 'utf8')).not.toContain('preview:');
+    expect(readFileSync(join(dir, 'vet.config.ts'), 'utf8')).toContain("  web: {\n    command: ['bunx', 'expo', 'start', '--web'");
+    expect(JSON.parse(readFileSync(join(dir, 'app.json'), 'utf8')).expo.platforms).toEqual(['ios', 'android', 'web']);
+  });
+
+  test('the bin: --dry-run writes nothing, --json says the choice', () => {
+    const dir = fresh();
+    const dry = vet(dir, 'init', '--no-web', '--dry-run');
+    expect(dry.exitCode).toBe(0);
+    expect(dry.stdout.toString()).toContain('would have created vet.config.ts');
+    expect(existsSync(join(dir, 'vet.config.ts'))).toBe(false);
+    const r = vet(dir, 'init', '--web', '--json');
+    expect(JSON.parse(r.stdout.toString()).platforms).toEqual(['ios', 'android', 'web']);
+    expect(vet(dir, 'init', '--web', '--no-web').exitCode).toBe(2);
+  });
+
+  test('with no preview, gate checks the rest and says the screens and flows are for vet device', () => {
+    const dir = app({
+      'package.json': '{"name":"x"}\n',
+      'vet.config.ts': `import { defineConfig } from '${resolve(import.meta.dir, '../src/config')}';\nexport default defineConfig({\n  preview: false,\n  sources: ['src'],\n  typecheck: ['true'],\n  screens: { home: { route: '/', file: 'src/a.ts' } },\n});\n`,
+      'src/a.ts': 'export const a = 1;\n',
+    });
+    Bun.spawnSync(['git', 'init', '-q'], { cwd: dir });
+    const r = vet(dir, 'gate', '--json');
+    expect(r.exitCode).toBe(0);
+    const out = JSON.parse(r.stdout.toString());
+    expect(out.results.map((x: { name: string }) => x.name)).toEqual(['typecheck', 'screens and flows']);
+    expect(out.results[1].skipped).toContain('vet device');
+    expect(vet(dir, 'drive', 'tap x').stderr.toString()).toContain('preview: false');
   });
 });

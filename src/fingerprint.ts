@@ -95,7 +95,10 @@ function installed(t: BuildTarget): string | undefined {
 export function buildIdentity(app: string): string {
   const plist = join(app, 'Info.plist');
   if (!existsSync(plist)) return 'installed';
-  const exe = spawnSync('plutil', ['-extract', 'CFBundleExecutable', 'raw', plist], { encoding: 'utf8', timeout: 10_000 }).stdout?.trim();
+  // plutil reads binary plists (a real build's); off macOS it's missing, and an XML plist is read as text.
+  const exe =
+    spawnSync('plutil', ['-extract', 'CFBundleExecutable', 'raw', plist], { encoding: 'utf8', timeout: 10_000 }).stdout?.trim() ||
+    /<key>CFBundleExecutable<\/key>\s*<string>([^<]+)<\/string>/.exec(readFileSync(plist, 'utf8'))?.[1];
   const h = createHash('sha256');
   for (const f of [plist, ...(exe ? [join(app, exe), join(app, `${exe}.debug.dylib`)] : [])]) if (existsSync(f)) h.update(readFileSync(f));
   return `sha256:${h.digest('hex').slice(0, 32)}`;

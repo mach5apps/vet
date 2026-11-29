@@ -15,14 +15,14 @@ export interface Served {
 
 /** Runs `web.build.command` from the app, into a fresh `web.build.dir`. */
 export async function buildWeb(cfg: Loaded): Promise<Result> {
-  const b = cfg.web.build;
+  const b = cfg.web?.build;
   if (!b) throw new Error('No web.build in the config');
   const dir = resolve(cfg.appDir, b.dir);
   const t = Date.now();
   rmSync(dir, { recursive: true, force: true });
   const p = Bun.spawn(b.command, {
     cwd: cfg.appDir,
-    env: { ...process.env, FORCE_COLOR: '0', ...cfg.web.env, ...b.env },
+    env: { ...process.env, FORCE_COLOR: '0', ...cfg.web?.env, ...b.env },
     stdout: 'pipe',
     stderr: 'pipe',
   });
