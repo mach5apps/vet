@@ -94,6 +94,13 @@ describe('maestro', () => {
     expect(y).toContain('# expect needs vet device');
   });
 
+  test("every link a flow opens is followed by accepting iOS's \"Open in\" alert", () => {
+    const y = maestroFlow('f', ['open /', 'state {"a":1}', 'open /settings'], t);
+    const links = y.split('\n').filter((l) => l.startsWith('- openLink:')).length;
+    expect(links).toBe(2);
+    expect(y.match(/- openLink: [^\n]+\n- runFlow:\n {4}when:\n {6}platform: iOS\n {6}visible: 'Open in \.\*'\n {4}commands:\n {6}- tapOn: 'Open'/g)?.length).toBe(2);
+  });
+
   test('reload relaunches keeping the save; hide and show leave and come back', () => {
     const y = maestroFlow('f', ['reload', 'hide', 'show'], t);
     expect(y).toContain('- runFlow: _vet/relaunch.yaml');
@@ -106,6 +113,13 @@ describe('maestro', () => {
     expect(dev['launch.yaml']).toContain('- clearState');
     expect(dev['launch.yaml']).toContain('openLink: "exp+x://expo-development-client/?url=http%3A%2F%2Flocalhost%3A8082&disableOnboarding=1&__expo_disable_fab=1&__expo_disable_auto_launch=1"');
     expect(dev['launch.yaml']).toContain('id: "home"');
+    // Android 17: clearState revokes local network, and the dev launcher would ask over the app.
+    expect(dev['launch.yaml']).toContain('      platform: Android\n    commands:\n      - setPermissions:\n          permissions:\n            android.permission.ACCESS_LOCAL_NETWORK: allow');
+    expect(dev['launch.yaml'].indexOf('setPermissions')).toBeGreaterThan(dev['launch.yaml'].indexOf('clearState'));
+    expect(dev['launch.yaml'].indexOf('setPermissions')).toBeLessThan(dev['launch.yaml'].indexOf('openLink'));
+    // iOS 26 asks "Open in “App”?" on every custom-scheme link: tapped Open right after the link.
+    const accept = "      runFlow:\n          when:\n            platform: iOS\n            visible: 'Open in .*'\n          commands:\n            - tapOn: 'Open'";
+    expect(dev['launch.yaml']).toContain(`openLink: "exp+x://expo-development-client/?url=http%3A%2F%2Flocalhost%3A8082&disableOnboarding=1&__expo_disable_fab=1&__expo_disable_auto_launch=1"\n      -${accept.slice(5)}`);
     expect(dev['relaunch.yaml']).not.toContain('clearState');
     expect(dev['relaunch.yaml']).toContain('exp+x://');
     const release = supportFlows(t);
@@ -576,6 +590,177 @@ describe('running jobs', async () => {
     expect(jobs(0)).toBe(1);
     expect(jobs(3)).toBe(3);
     expect(jobs()).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('the prebuilt web bundle', async () => {
+  const { buildWeb, serveBuilt } = await import('../src/built');
+  const app = mkdtempSync(join(tmpdir(), 'vet-built-'));
+  afterAll(() => rmSync(app, { recursive: true, force: true }));
+  const cfg = (command: string[]) =>
+    ({ appDir: app, web: { command: [], port: 0, env: { FROM_WEB: 'w' }, build: { command, dir: 'out', env: { FROM_BUILD: 'b' } } } }) as unknown as Parameters<typeof buildWeb>[0];
+  const script = (body: string) => ['bash', '-c', body];
+
+  test('builds from the app into a fresh dir, with web.env under build.env', async () => {
+    mkdirSync(join(app, 'out'), { recursive: true });
+    writeFileSync(join(app, 'out', 'stale.js'), 'old');
+    const r = await buildWeb(cfg(script('mkdir -p out && echo "$FROM_WEB$FROM_BUILD" > out/index.html')));
+    expect(r.ok).toBe(true);
+    expect(r.name).toBe('web build');
+    expect(readFileSync(join(app, 'out', 'index.html'), 'utf8').trim()).toBe('wb');
+    expect(existsSync(join(app, 'out', 'stale.js'))).toBe(false);
+  });
+
+  test('a failing build fails with its output; one that writes no index.html says so', async () => {
+    const bad = await buildWeb(cfg(script('echo broken bundle >&2; exit 3')));
+    expect(bad.ok).toBe(false);
+    expect(bad.output).toContain('broken bundle');
+    const empty = await buildWeb(cfg(script('true')));
+    expect(empty.ok).toBe(false);
+    expect(empty.output).toContain('index.html');
+  });
+
+  test('serves files, index.html for every other route, and nothing outside its dir', async () => {
+    mkdirSync(join(app, 'site', '_expo'), { recursive: true });
+    writeFileSync(join(app, 'site', 'index.html'), '<p>app</p>');
+    writeFileSync(join(app, 'site', '_expo', 'entry.js'), 'js');
+    writeFileSync(join(app, 'secret.txt'), 'no');
+    const s = serveBuilt(join(app, 'site'));
+    try {
+      expect(await (await fetch(`${s.url}/_expo/entry.js`)).text()).toBe('js');
+      const route = await fetch(`${s.url}/settings`);
+      expect(await route.text()).toBe('<p>app</p>');
+      expect(route.headers.get('content-type')).toContain('text/html');
+      expect(await (await fetch(`${s.url}/..%2fsecret.txt`)).text()).toBe('<p>app</p>');
+    } finally {
+      s.stop();
+    }
+  });
+});
+
+describe('device runs with the agemu driver, against a fake agemu', () => {
+  const made: string[] = [];
+  const saved = { ...process.env };
+  afterAll(() => {
+    for (const d of made) rmSync(d, { recursive: true, force: true });
+    process.env = saved;
+  });
+  /** An app with flows, a fake adb (its emulator runs AVD Pixel_E2E), and a fake agemu that logs each call and shows `home` saying "Hello". */
+  const rig = async (flows: Record<string, string>, agemuDevices = '[{"id":"android:Pixel_E2E","name":"agemu-pixel","platform":"android","state":"booted"}]') => {
+    const dir = mkdtempSync(join(tmpdir(), 'vet-agemu-'));
+    made.push(dir);
+    const tree = JSON.stringify({ width: 1080, height: 2400, root: { role: 'window', frame: { x: 0, y: 0, w: 1080, h: 2400 }, children: [{ id: 'home', role: 'other', enabled: true, frame: { x: 0, y: 100, w: 1080, h: 200 }, children: [{ role: 'text', text: 'Hello there', frame: { x: 10, y: 110, w: 500, h: 50 } }] }] } });
+    const files: Record<string, string> = {
+      'vet.config.ts': "export default { sources: ['src'], web: { command: ['true'], port: 0 }, screens: {}, flows: 'flows', native: { ready: 'home', fingerprint: false, driver: 'agemu' } };\n",
+      'app.json': '{"expo":{"slug":"fake","scheme":"fake","android":{"package":"com.example.fake"}}}\n',
+      ...Object.fromEntries(Object.entries(flows).map(([n, t]) => [`flows/${n}.flow`, t])),
+      'bin/adb': `#!/bin/sh
+echo "$*" >> "${dir}/adb.log"
+case "$*" in
+  devices) printf 'List of devices attached\\nemulator-5554\\tdevice\\n' ;;
+  *"emu avd name"*) printf 'Pixel_E2E\\nOK\\n' ;;
+  *getprop*) echo 1 ;;
+esac
+exit 0
+`,
+      'bin/agemu': `#!/bin/sh
+echo "$*" >> "${dir}/agemu.log"
+case "$1" in
+  devices) echo '${agemuDevices}' ;;
+  ui) echo '${tree}' ;;
+  screenshot) shift; while [ "$1" != "-o" ]; do shift; done; echo png > "$2" ;;
+esac
+exit 0
+`,
+    };
+    for (const [f, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, f)), { recursive: true });
+      writeFileSync(join(dir, f), text, { mode: 0o755 });
+    }
+    process.env.PATH = `${join(dir, 'bin')}:${saved.PATH}`;
+    process.env.VET_AGEMU_WAIT_MS = '300';
+    const cfg = await loadConfig(dir);
+    const log: string[] = [];
+    const run = () => deviceRun(cfg, { platform: 'android', flows: [], release: true, log: (x) => log.push(x) });
+    const calls = (f: string) => (existsSync(join(dir, f)) ? readFileSync(join(dir, f), 'utf8') : '');
+    return { run, calls, log };
+  };
+
+  test('runs each flow from a clean launch through agemu, on the agemu device for the emulator vet picked', async () => {
+    const { run, calls } = await rig({ a: 'open /\nsee home\nsee home "Hello"\ntap home\ntap "Hello"\nstate {"x":1}\nclock +5m\nopen /settings\nshot one\n' });
+    const results = await run();
+    expect(results.map((r) => [r.name, r.ok, r.output])).toEqual([['device android a', true, undefined]]);
+    const a = calls('agemu.log');
+    expect(a).toContain('clear-data -d android:Pixel_E2E com.example.fake');
+    // Android 17's local-network permission, revoked by the clear, is granted back before launch.
+    expect(calls('adb.log')).toContain('-s emulator-5554 shell pm grant com.example.fake android.permission.ACCESS_LOCAL_NETWORK');
+    expect(a).toContain('launch -d android:Pixel_E2E com.example.fake --wait-id home');
+    expect(a).toContain('tap -d android:Pixel_E2E --id home');
+    expect(a).toContain('tap -d android:Pixel_E2E --contains Hello');
+    expect(a).toContain(`open -d android:Pixel_E2E fake://vet/state?patch=${encodeURIComponent('{"x":1}')}`);
+    expect(a).toContain('open -d android:Pixel_E2E fake://vet/clock?advance=300000');
+    expect(a).toContain('open -d android:Pixel_E2E fake://settings');
+    // The first `open /` is the launch itself; vet's own teardown still runs.
+    expect(a).not.toContain('fake:// ');
+    expect(calls('adb.log')).toContain('-s emulator-5554 shell am force-stop com.example.fake');
+  }, 20_000);
+
+  test('a step that never holds fails its flow, naming the step, and the next flow still runs', async () => {
+    const { run } = await rig({ a: 'open /\nsee missing\ntap home\n', b: 'open /\ngone missing\n' });
+    const results = await run();
+    const a = results.find((r) => r.name === 'device android a')!;
+    const b = results.find((r) => r.name === 'device android b')!;
+    expect(a.ok).toBe(false);
+    expect(a.output).toContain('see missing: no missing on screen');
+    expect(b.ok).toBe(true);
+  }, 20_000);
+
+  test('a device agemu did not make stops the run, saying how to make one', async () => {
+    const { run } = await rig({ a: 'open /\n' }, '[]');
+    await expect(run()).rejects.toThrow(/agemu drives only the devices it made/);
+  }, 20_000);
+});
+
+describe('agemu: finding a target on screen', async () => {
+  const { matches } = await import('../src/agemu');
+  const f = (y: number) => ({ x: 0, y, w: 100, h: 40 });
+  const t = { width: 400, height: 800, root: { frame: f(0), children: [{ id: 'row', frame: f(10), children: [{ text: 'Buy kettle', frame: f(10) }] }, { id: 'below', frame: f(900) }] } };
+  test('by id; by text the innermost holder; off-screen elements are not on screen', () => {
+    expect(matches(t, { id: 'row' }).length).toBe(1);
+    expect(matches(t, { text: 'kettle' }).map((e) => e.text)).toEqual(['Buy kettle']);
+    expect(matches(t, { id: 'below' })).toEqual([]);
+  });
+
+  test("iOS's \"Open in\" alert: its Open button only when the alert's title is on screen", async () => {
+    const { openAlertButton } = await import('../src/agemu');
+    const open = { role: 'button', label: 'Open', frame: { x: 615, y: 1350, w: 420, h: 144 } };
+    const alert = { width: 1206, height: 2622, root: { frame: f(0), children: [{ label: 'Open in “Crumbtrail (Dev)”?', frame: f(900) }, { role: 'button', label: 'Cancel', frame: f(1000) }, open] } };
+    expect(openAlertButton(alert)).toBe(open);
+    // An app's own "Open" button, with no alert, is left alone.
+    expect(openAlertButton({ width: 1206, height: 2622, root: { frame: f(0), children: [open] } })).toBeUndefined();
+  });
+});
+
+describe('the iOS build identity vet records with the fingerprint', async () => {
+  const { buildIdentity } = await import('../src/fingerprint');
+  const made: string[] = [];
+  afterAll(() => {
+    for (const d of made) rmSync(d, { recursive: true, force: true });
+  });
+  const app = (dylib: string) => {
+    const dir = join(mkdtempSync(join(tmpdir(), 'vet-app-')), 'X.app');
+    made.push(dirname(dir));
+    mkdirSync(dir);
+    writeFileSync(join(dir, 'Info.plist'), '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>X</string></dict></plist>');
+    writeFileSync(join(dir, 'X'), 'stub');
+    writeFileSync(join(dir, 'X.debug.dylib'), dylib);
+    return dir;
+  };
+  test('the same build copied again (as Maestro reinstalls it) is the same; a rebuilt one is not', () => {
+    const a = buildIdentity(app('code v1'));
+    expect(a).toMatch(/^sha256:[0-9a-f]{32}$/);
+    expect(buildIdentity(app('code v1'))).toBe(a);
+    expect(buildIdentity(app('code v2'))).not.toBe(a);
   });
 });
 

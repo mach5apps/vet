@@ -5,6 +5,7 @@ import { basename, join, relative } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import { close, open, run } from '../src/browser';
+import { buildWeb, serveBuilt, type Served } from '../src/built';
 import { loadConfig, shipsWeb, type Loaded } from '../src/config';
 import { init } from '../src/init';
 import { defaultBase } from '../src/git';
@@ -32,7 +33,7 @@ const HELP = `vet: check what a change touches, prove it on the real UI, gate be
   vet drive "<step>"...         drive the app step by step (see steps below), then check the screen
   vet flows [<name>...]         run user flows (flows/*.flow) on the web
   vet flows --maestro <dir>     write the flows as Maestro YAML for iOS and Android
-  vet device ios|android [<flow>...] [--record] [--release] [--device <id>] [--no-boot]
+  vet device ios|android [<flow>...] [--record] [--release] [--device <id>] [--no-boot] [--driver maestro|agemu]
                                 run the flows on a simulator or emulator with Maestro
   vet device build ios|android  build and install the dev build, and record its native fingerprint
   vet device record ios|android record the fingerprint of a dev build made from this tree some other way
@@ -43,10 +44,12 @@ const HELP = `vet: check what a change touches, prove it on the real UI, gate be
   vet note "<what happened>"    log tooling friction to .vet/notes.md
 
 Options: --dry-run (init: say what would change), --json (machine output), --app <dir>, --base <ref> (default origin/main), -j <n>,
+         --built (affected, screen, flows: check the prebuilt web bundle, as gate and proof do),
          --no-cache (run every check, even one whose inputs match an earlier pass).
 device:  --record (write screenshot baselines), --release (a release build: no dev server),
          --device <id> (an adb serial or simulator UDID, when more than one is up),
-         --no-boot (Android: don't boot an AVD when no device is up).
+         --no-boot (Android: don't boot an AVD when no device is up),
+         --driver maestro|agemu (what runs the steps; agemu: agentic-emulator, on agemu-* devices only).
 
 Steps: open <route> · tap <id|"text"> · see <id|"text"> ["text"] · gone <id> · type <id> <text>
        label <id> "text" · enabled|disabled <id> · checked|unchecked <id>
@@ -62,6 +65,8 @@ const { values: opts, positionals } = parseArgs({
     app: { type: 'string' },
     base: { type: 'string' },
     all: { type: 'boolean' },
+    built: { type: 'boolean' },
+    driver: { type: 'string' },
     maestro: { type: 'string' },
     record: { type: 'boolean' },
     release: { type: 'boolean' },
@@ -112,10 +117,42 @@ function testJob(cfg: Loaded, files: string[]): Job[] {
   return [keyed(cfg, command(`tests (${files.length} files)`, cfg.appDir, argv), cacheOf(cfg).commandKey(argv))];
 }
 
-/** How the server the browser jobs used came up: fresh for this run, or warm from an earlier one. */
+/** How browser jobs reach the app: the warm dev server, a fresh one (gate without a build), or the prebuilt bundle. */
+type Serve = 'warm' | 'fresh' | 'built';
+/** Results that came before the browser jobs (the web build), and the built bundle's server. */
+let before: Result[] = [];
+let served: Served | undefined;
+/** How the server the browser jobs used came up: fresh for this run (a new build counts), or warm from an earlier one. */
 let trust: Trust = 'warm';
 
-async function browserJobs(cfg: Loaded, screens: string[], flows: string[], fresh = false): Promise<Job[]> {
+/** The app's address for `serve`; undefined when the web build failed (its result says why). */
+async function appUrl(cfg: Loaded, serve: Serve): Promise<string | undefined> {
+  if (serve === 'built') {
+    const b = await buildWeb(cfg);
+    before.push(b);
+    say(line(b));
+    if (!b.ok) return undefined;
+    served = serveBuilt(join(cfg.appDir, cfg.web!.build!.dir));
+    trust = 'fresh';
+    return served.url;
+  }
+  const { url, warm } = await ensureServer(cfg, say, { fresh: serve === 'fresh' });
+  if (!warm) say('web server up');
+  trust = warm ? 'warm' : 'fresh';
+  return url;
+}
+
+/** `built` when the config has a web build and the verb (or --built) asks for it. */
+const serveFor = (cfg: Loaded, wantBuilt: boolean, otherwise: Serve): Serve => {
+  if ((wantBuilt || opts.built) && cfg.web?.build) return 'built';
+  if (opts.built) throw new Error('--built needs web.build in the config');
+  return otherwise;
+};
+
+/** Thrown by a job whose built bundle never came: it is reported as not run, not as failing. */
+class NoBuild extends Error {}
+
+async function browserJobs(cfg: Loaded, screens: string[], flows: string[], serve: Serve = 'warm'): Promise<Job[]> {
   if (screens.length + flows.length === 0) return [];
   if (!cfg.preview) {
     // No browser for this app: say what didn't run here, and where it does.
@@ -125,18 +162,28 @@ async function browserJobs(cfg: Loaded, screens: string[], flows: string[], fres
   const all = flowFiles(cfg);
   for (const n of screens) if (!cfg.screens[n]) throw new Error(`No screen "${n}". Screens: ${Object.keys(cfg.screens).join(', ')}`);
   for (const n of flows) if (!all[n]) throw new Error(`No flow "${n}". Flows: ${Object.keys(all).join(', ')}`);
-  // The server starts when the first job that isn't cached asks for it: a run that's all cached needs none.
-  let up: Promise<string> | undefined;
-  const url = () =>
-    (up ??= ensureServer(cfg, say, { fresh }).then(({ url, warm }) => {
-      if (!warm) say('web server up');
-      trust = warm ? 'warm' : 'fresh';
-      return url;
-    }));
+  // The server (or the build) starts when the first job that isn't cached asks for it: a run that's
+  // all cached needs neither.
+  let up: Promise<string | undefined> | undefined;
+  const url = async () => {
+    up ??= appUrl(cfg, serve);
+    const u = await up;
+    if (!u) throw new NoBuild('the web build failed (see "web build"), so this did not run');
+    return u;
+  };
+  // A pass on the built bundle and one on the dev server are different passes.
+  const kind = serve === 'built' ? `built:${JSON.stringify(cfg.web?.build)}` : 'dev';
   const c = cacheOf(cfg);
+  const guard = (job: Job): Job => ({
+    ...job,
+    run: () => job.run().catch((e) => {
+      if (e instanceof NoBuild) return { ok: true, findings: [], skipped: e.message };
+      throw e;
+    }),
+  });
   return [
-    ...screens.map((n) => keyed(cfg, screenJob(cfg, url, n, cfg.screens[n]), c.browserKey({ screen: n, ...cfg.screens[n] }, 'dev'))),
-    ...flows.map((n) => keyed(cfg, flowJob(cfg, url, n, all[n]), c.browserKey({ flow: n, text: all[n] }, 'dev'))),
+    ...screens.map((n) => keyed(cfg, guard(screenJob(cfg, url, n, cfg.screens[n])), c.browserKey({ screen: n, ...cfg.screens[n] }, kind))),
+    ...flows.map((n) => keyed(cfg, guard(flowJob(cfg, url, n, all[n])), c.browserKey({ flow: n, text: all[n] }, kind))),
   ];
 }
 
@@ -182,10 +229,14 @@ async function execute(cfg: Loaded, commands: Job[], browser: () => Promise<Job[
     return runAll(cfg, fromCache(cfg, b, fresh), { limit, retry: true, onDone });
   });
   try {
-    const results = [...(await cmd), ...(await web)];
+    const [c, w] = [await cmd, await web];
+    const results = [...c, ...before, ...w];
     remember(cfg, results, names);
     return results;
   } finally {
+    before = [];
+    served?.stop();
+    served = undefined;
     await close();
   }
 }
@@ -216,11 +267,17 @@ function dropBuildInfo(cfg: Loaded) {
   for (const f of readdirSync(cfg.stateDir)) if (f.includes('tsbuildinfo')) rmSync(join(cfg.stateDir, f), { recursive: true, force: true });
 }
 
-async function affected(cfg: Loaded) {
+async function affected(cfg: Loaded, built = false) {
   const plan = await planFromGit(cfg, opts.base ?? defaultBase(cfg.repoDir));
   const info = describe(cfg, plan);
-  const results = await execute(cfg, [...(plan.typecheck ? typecheckJob(cfg) : []), ...lintJob(cfg, plan.changed), ...testJob(cfg, plan.tests)], () => browserJobs(cfg, plan.screens, plan.flows));
+  const results = await execute(cfg, [...(plan.typecheck ? typecheckJob(cfg) : []), ...lintJob(cfg, plan.changed), ...testJob(cfg, plan.tests)], () => browserJobs(cfg, plan.screens, plan.flows, serveFor(cfg, built, 'warm')));
   return { results, info };
+}
+
+function driverOpt(): 'maestro' | 'agemu' | undefined {
+  if (opts.driver === undefined) return undefined;
+  if (opts.driver !== 'maestro' && opts.driver !== 'agemu') throw new Error(`--driver takes maestro or agemu, not "${opts.driver}"`);
+  return opts.driver;
 }
 
 async function main(): Promise<number> {
@@ -257,7 +314,7 @@ async function main(): Promise<number> {
     case 'screen': {
       const names = opts.all ? Object.keys(cfg.screens) : args;
       if (names.length === 0) throw new Error(`Name a screen, or --all. Screens: ${Object.keys(cfg.screens).join(', ')}`);
-      return report(cfg, 'screen', await execute(cfg, [], () => browserJobs(cfg, names, [])), started, !!opts.json);
+      return report(cfg, 'screen', await execute(cfg, [], () => browserJobs(cfg, names, [], serveFor(cfg, false, 'warm'))), started, !!opts.json);
     }
     case 'flows': {
       const all = flowFiles(cfg);
@@ -273,14 +330,14 @@ async function main(): Promise<number> {
         say(`wrote ${names.length} Maestro flow(s) to ${opts.maestro}; to run them on a device, use: vet device ios|android`);
         return 0;
       }
-      return report(cfg, 'flows', await execute(cfg, [], () => browserJobs(cfg, [], names)), started, !!opts.json);
+      return report(cfg, 'flows', await execute(cfg, [], () => browserJobs(cfg, [], names, serveFor(cfg, false, 'warm'))), started, !!opts.json);
     }
     case 'device': {
       const sub = args[0] === 'build' || args[0] === 'record' ? args[0] : undefined;
       const platform = sub ? args[1] : args[0];
       if (platform !== 'ios' && platform !== 'android') throw new Error('vet device takes a platform: vet device [build|record] ios|android [<flow>...]');
       try {
-        const o = { platform, flows: args.slice(sub ? 2 : 1), record: opts.record, release: opts.release, device: opts.device, noBoot: opts['no-boot'], log: say, stream: !opts.json } as const;
+        const o = { platform, flows: args.slice(sub ? 2 : 1), record: opts.record, release: opts.release, device: opts.device, noBoot: opts['no-boot'], driver: driverOpt(), log: say, stream: !opts.json } as const;
         if (sub) {
           const t = await target(cfg, { ...o, flows: [] });
           if (sub === 'record') {
@@ -338,13 +395,13 @@ async function main(): Promise<number> {
       if (stop !== undefined) return stop;
       dropBuildInfo(cfg);
       const results = await execute(cfg, [...typecheckJob(cfg), ...lintJob(cfg), ...testJob(cfg, testFiles(cfg))], () =>
-        browserJobs(cfg, Object.keys(cfg.screens), Object.keys(flowFiles(cfg)), true), true);
+        browserJobs(cfg, Object.keys(cfg.screens), Object.keys(flowFiles(cfg)), serveFor(cfg, true, 'fresh')), true);
       return report(cfg, 'gate', results, started, !!opts.json);
     }
     case 'proof': {
       const stop = conflicts(cfg, 'proof');
       if (stop !== undefined) return stop;
-      const { results, info } = await affected(cfg);
+      const { results, info } = await affected(cfg, true);
       const dir = join(cfg.stateDir, 'proof');
       mkdirSync(dir, { recursive: true });
       const shots = results.flatMap((r) => r.shots ?? []);

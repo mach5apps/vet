@@ -71,7 +71,7 @@ use `bun run vet <verb>`.
 | `vet device build ios\|android` | Build and install the dev build, and record its native fingerprint |
 | `vet test [<file>...]` | Unit and property tests |
 | `vet proof` | `affected`, then `.vet/proof/proof.md` and screenshots for the PR |
-| `vet gate` | Everything, from cold (fresh web server, no `.vet/*tsbuildinfo`), except passes whose inputs are unchanged; run before a PR is ready |
+| `vet gate` | Everything, from cold (fresh web server or a fresh `web.build`, no `.vet/*tsbuildinfo`), except passes whose inputs are unchanged; run before a PR is ready |
 | `vet server [stop]` | The warm web server vet reuses (`stop` stops the device server too, after closing the app on the device) |
 | `vet note "<text>"` | Log tooling friction to `.vet/notes.md` |
 
@@ -152,6 +152,37 @@ screen, console errors) counts either way: it's the same on the phone.
 what `--no-preview` does: Expo then won't build for the web at all, and `affected`, `proof` and
 `gate` check types, lint and tests, with one `-` line naming the screens and flows to run with
 `vet device`. Choose it only for an app whose code can't draw on the web.
+
+## The prebuilt web bundle
+
+With `web.build` in the config, `gate` and `proof` export the app once and check the static
+files instead of the dev server (`affected`, `screen` and `flows` take `--built` to do the same):
+
+```ts
+web: {
+  command: ['bunx', 'expo', 'start', '--web', '--port', '{port}'],
+  port: 8081,
+  build: { command: ['bunx', 'expo', 'export', '--platform', 'web', '--output-dir', '.vet/web-build'], dir: '.vet/web-build', env: { EXPO_PUBLIC_VET: '1' } },
+},
+```
+
+`command` runs from the app with `web.env` and then `build.env`, into a `dir` vet empties first;
+vet serves `dir` itself on a free port, answering every route that names no file with
+`index.html`. The build is a result of its own (`web build`); when it fails, no screen or flow
+runs. A production bundle needs no Metro to start and loads faster in every browser job:
+Driftlight's gate went from 64-67 s to 49 s, flows and screens about 22% faster (a 4-core
+container, Metro's cache warm; a cold cache adds about 20 s to the export).
+
+What changes: React's development warnings don't exist in a production build, so vet's
+console-error check no longer sees them; `affected` still runs on the dev server and does. The
+app's test hooks must be on in this build too, keyed on a variable from `build.env` rather than on
+`NODE_ENV` alone (Driftlight's: `src/state/store.ts`):
+
+```ts
+if (process.env.NODE_ENV !== 'production' || process.env.EXPO_PUBLIC_VET === '1') window.__vet = { ... };
+```
+
+Never ship that variable in a store build: `EXPO_PUBLIC_*` values are inlined into the bundle.
 
 ## Steps
 
@@ -271,6 +302,30 @@ A run:
    blocks adb's server for about two minutes: every adb command, and the next run, hangs.
    `vet server stop` does the same for the device server's forward before stopping it.
 
+**Two drivers.** Maestro runs the steps by default. With `native.driver: 'agemu'` (or
+`--driver agemu`, or `VET_DRIVER=agemu`), vet runs each flow's steps itself through
+[agentic-emulator](https://github.com/piotr-graczyk-dev/agentic-emulator) (`agemu`), which reads
+the screen in milliseconds where Maestro takes hundreds, and needs no JVM. Everything around the
+steps stays vet's (the device found, the fingerprint, `before`, Metro, `adb reverse`, the
+teardown), and so does the step language: the same `.flow` files run on either driver. What's
+different under agemu:
+
+- It drives only devices agemu made: `agemu create --platform android --name pixel`, then
+  `agemu boot agemu-pixel` (a new Android device prepares once, 7-8 minutes), then
+  `vet device build android` onto it. agemu needs an Apple Silicon Mac for iOS, and macOS, or
+  Linux with `/dev/kvm` (WSL2 with nested virtualization), for Android. No real phones.
+- Hand-written Maestro flows (`native.maestro`) don't run; `shot` captures and records baselines
+  but doesn't compare them yet.
+- Each flow starts from `agemu clear-data` (and no keychain wipe on iOS), then the dev-client link.
+- On iOS, agemu's screen lists only accessibility elements (buttons, text, inputs). A test ID on
+  a plain container view (a screen's root, say) isn't on it, so a `native.ready` or `see` on one
+  never holds under agemu, while Maestro finds it. Point them at an accessible element instead.
+
+To measure both on one device, from the app's directory:
+`bun node_modules/@mach5apps/vet/bench/device-drivers.ts android` (or `ios`). It makes and boots
+an `agemu-vet` device if none is up, installs the dev build, times a screenshot, a screen read and
+one more step both ways, runs the same flows with each driver, and writes `.vet/device-bench.md`.
+
 **Nothing waits forever.** Every adb call has a time limit (15 s, `VET_ADB_TIMEOUT_MS`): a wedged
 adb ends the run saying so, and what to do. Maestro is stopped when it prints nothing for
 `native.idleMinutes` (default 5), and the run says which flow it was on.
@@ -301,6 +356,19 @@ client's link to Metro (`exp+<slug>://expo-development-client/?url=…&disableOn
 also skips the dev menu's intro sheet. Launching first and linking second races the dev launcher,
 which then drops the link, so the link is the launch. It waits for `native.ready` and retries a
 launch that hangs. `reload` stops the app and starts it the same way without clearing it.
+
+On Android 17 (SDK 37, the image agemu makes), a debug build can't reach Metro without
+`ACCESS_LOCAL_NETWORK`, and the dev launcher asks for it in a dialog over the app. Clearing the
+app's data revokes it, so after each clear both drivers grant it again before the link: Maestro
+with `setPermissions` (Maestro 2.1 or later), agemu with `adb shell pm grant`. Older Android has
+no such permission and ignores the grant.
+
+On an iOS 26 simulator, every custom-scheme link (the dev-client link, and each `open`, `state`,
+`clock` and `expect` link) raises "Open in “App”?" over the app, and the simulator doesn't keep
+the answer. Both drivers tap Open when it shows: Maestro with a conditional step after each
+`openLink` (about 1.4 s when there's no alert), agemu by reading the screen after each `open`.
+The dev build's recorded identity on iOS is a hash of its Info.plist, executable and debug dylib,
+not its install time, because Maestro's `clearState` reinstalls the same `.app` on iOS.
 
 ```ts
 native: {

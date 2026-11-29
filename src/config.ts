@@ -39,7 +39,18 @@ export interface VetConfig {
   lint?: { command: string[]; all?: string[] };
   tests?: { files: string[]; command: string[] };
   /** The web dev server vet's preview runs on. Needed unless `preview` is false. */
-  web?: { command: string[]; port: number; env?: Record<string, string>; ready?: string };
+  web?: {
+    command: string[];
+    port: number;
+    env?: Record<string, string>;
+    ready?: string;
+    /**
+     * The app exported as static files, for `gate` and `proof` (and `--built`): `command` runs from
+     * the app with `env` (over `web.env`) and writes `dir`, served with index.html for every route.
+     * The app's test hooks (`window.__vet`) must be on in that build: key them on a variable in `env`.
+     */
+    build?: { command: string[]; dir: string; env?: Record<string, string> };
+  };
   viewport?: { width: number; height: number };
   screens: Record<string, Screen>;
   /** Directory of *.flow files, relative to the app. */
@@ -58,6 +69,12 @@ export interface NativeApp {
 }
 
 export interface Native {
+  /**
+   * What runs the flows on the device: 'maestro' (the default), or 'agemu' (agentic-emulator: vet
+   * runs each step itself, a screen read in milliseconds; only on agemu-* simulators and emulators).
+   * `--driver` or VET_DRIVER overrides it for a run.
+   */
+  driver?: 'maestro' | 'agemu';
   /**
    * The build to drive. Defaults to app.json's bundle id (iOS) or package (Android), scheme and slug.
    * A function gets the platform and whether it is a release build, for a dev variant's own id.

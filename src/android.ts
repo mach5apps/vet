@@ -66,6 +66,16 @@ export function adb(bin: string, args: string[], timeout = adbTimeout()): { ok: 
   return { ok: r.status === 0, out: r.stdout ?? '' };
 }
 
+/**
+ * Android 17 (SDK 37) blocks a debug build's traffic to Metro until the app holds this, and the dev
+ * launcher asks for it in a dialog over the app at launch. Clearing the app's data (both drivers do,
+ * before each flow) revokes it, so it is granted again after every clear.
+ */
+export const LOCAL_NETWORK = 'android.permission.ACCESS_LOCAL_NETWORK';
+
+/** Grants LOCAL_NETWORK to the app. Older Android has no such permission and refuses: that's fine. */
+export const grantLocalNetwork = (bin: string, serial: string, appId: string) => adb(bin, ['-s', serial, 'shell', 'pm', 'grant', appId, LOCAL_NETWORK]);
+
 /** Serials of the Android devices adb can drive (an `unauthorized` or `offline` one isn't). */
 export const devices = (bin: string, timeout?: number) =>
   adb(bin, ['devices'], timeout).out.split('\n').slice(1).map((l) => /^(\S+)\tdevice\s*$/.exec(l)?.[1]).filter((s): s is string => !!s);
