@@ -52,6 +52,12 @@ export interface VetConfig {
     build?: { command: string[]; dir: string; env?: Record<string, string> };
   };
   viewport?: { width: number; height: number };
+  /**
+   * The time zone the preview's browser, the tests and the dev server run in (an IANA name), so a
+   * flow's `clock at 2026-11-24T09:00:00` and a fixed epoch in its `state` mean the same moment on
+   * every machine. Default UTC: a gate that passes in the cloud passes on a Mac at UTC−5 too.
+   */
+  timezone?: string;
   screens: Record<string, Screen>;
   /** Directory of *.flow files, relative to the app. */
   flows?: string;
@@ -117,6 +123,8 @@ export interface Native {
 
 export interface Loaded extends VetConfig {
   platforms: Target[];
+  /** The time zone everything runs in (`timezone`, default UTC). */
+  timezone: string;
   preview: boolean;
   /** Absolute path of the app (the directory holding vet.config.ts). */
   appDir: string;
@@ -143,7 +151,11 @@ export async function loadConfig(from = process.cwd(), app?: string): Promise<Lo
   if (config.preview !== false && !config.web) throw new Error(`${join(dir, 'vet.config.ts')} has no web server for the preview: add one (web: { command, port }), or set preview: false.`);
   let repo = dir;
   while (!existsSync(join(repo, '.git')) && dirname(repo) !== repo) repo = dirname(repo);
+  // Every process vet starts (the tests, the dev server, the build) inherits the zone.
+  const timezone = config.timezone ?? 'UTC';
+  process.env.TZ = timezone;
   return {
+    timezone,
     viewport: { width: 390, height: 844 },
     global: ['package.json', 'app.json', 'vet.config.ts', 'tsconfig.json', 'metro.config.js', 'bun.lock'],
     ...config,

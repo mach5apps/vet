@@ -68,7 +68,7 @@ export async function collect(s: Session): Promise<void> {
 
 export async function open(cfg: Loaded, url: string): Promise<Session> {
   const b = await launch();
-  const context = await b.newContext({ viewport: cfg.viewport, deviceScaleFactor: 1, reducedMotion: 'reduce' });
+  const context = await b.newContext({ viewport: cfg.viewport, deviceScaleFactor: 1, reducedMotion: 'reduce', timezoneId: cfg.timezone });
   const page = await context.newPage();
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(`uncaught: ${e.message}`));

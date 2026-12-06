@@ -207,6 +207,12 @@ vet waits for the app's URL to hold still for a few frames, so a tap that naviga
 before the next step: a `reload` reloads the screen the tap went to. A flow may start with `# screens: a, b` to run whenever those screens do; without it, vet
 runs the flow when a file that draws one of its test ids is affected.
 
+Everything vet runs is in one time zone, `timezone` in `vet.config.ts` (an IANA name, default
+`UTC`): the preview's browser, and `TZ` for the tests, the dev server and the build. So
+`clock at 2026-11-24T09:00:00` (no zone: local time) and a fixed epoch in a `state` step mean the
+same moment on a laptop at UTC−5 as in the cloud, and a day that rolls over at local midnight rolls
+over at the same step everywhere. On a device the phone's own zone applies.
+
 ## What a screen check finds
 
 - axe-core accessibility violations (WCAG 2.1 A and AA), contrast included. Serious and critical
