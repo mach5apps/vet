@@ -1,7 +1,7 @@
 // Runs one persona on the app through `claude -p`, over one or more days, printing its thoughts live.
 //
-//   bun bench/panel/run.ts bench/panel/personas/p1-skimmer.md [--url http://localhost:8090] [--model sonnet]
-//       [--round r2] [--run 1] [--days 1,2] [--minutes 15] [--budget <usd>]
+//   bun bench/panel/run.ts bench/panel/people/p2-rager.md --scenario bench/panel/scenarios/driftlight/two-days.md
+//       [--url http://localhost:8090] [--model sonnet] [--round r3] [--run 1] [--days 1,2] [--minutes 15] [--budget <usd>]
 //
 // The phone (phone.ts: one browser page on the app) lives for the whole run, so saved state, the
 // app's clock and its notifications carry from day to day. Each day is a fresh `claude -p` session
@@ -16,7 +16,7 @@
 // count against the plan's usage limits. --budget (claude's --max-budget-usd, which stops a session
 // when that estimate reaches it) is off unless given.
 //
-// Output in .vet/panel/<round>/<persona>-<run>/: steps.jsonl (one line per act, as it happens),
+// Output in .vet/panel/<round>/<scenario>.<person>-<run>/: steps.jsonl (one line per act, as it happens),
 // shots/, day<N>.claude.jsonl (the raw stream), day<N>.state.json, result.json (days, goal checks).
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -24,30 +24,34 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 
-import { holds, readPersona } from './persona';
+import { holds, readPerson, readScenario, type Scenario } from './persona';
 import { type End, Phone } from './phone';
 
 const args = process.argv.slice(2);
 const opt = (name: string, dflt: string) => { const i = args.indexOf(`--${name}`); return i >= 0 ? args[i + 1] : dflt; };
 const file = args.find((a) => a.endsWith('.md'));
-if (!file) throw new Error('usage: bun bench/panel/run.ts <persona.md> [--url u] [--model m] [--round name] [--run n] [--days 1,2] [--budget usd]');
+if (!file) throw new Error('usage: bun bench/panel/run.ts <person.md> [--scenario s.md] [--url u] [--model m] [--round name] [--run n] [--days 1,2] [--budget usd]');
 
-const persona = readPersona(file);
+const person = readPerson(file);
+const scenario: Scenario = opt('scenario', '')
+  ? readScenario(opt('scenario', ''))
+  : { id: 'free', people: 'all', days: [1], checks: [], situation: 'You just installed this app. Try it out.' };
 const run = Number(opt('run', '1'));
-const knobs: Record<string, any> = { ...persona.knobs, seed: (persona.knobs.seed ?? 1) + run * 1000 };
-const id = `${knobs.id}-${run}`;
+const knobs: Record<string, any> = { ...person.knobs, id: person.id, seed: (person.knobs.seed ?? 1) + run * 1000 };
+const id = `${scenario.id}.${person.id}-${run}`;
 const model = opt('model', 'sonnet');
 const round = opt('round', new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-'));
 const out = resolve('.vet/panel', round, id);
 mkdirSync(out, { recursive: true });
-const days = opt('days', '') ? opt('days', '1').split(',').map(Number) : persona.days;
+const days = opt('days', '') ? opt('days', '1').split(',').map(Number) : scenario.days;
+const minutes = Number(opt('minutes', String(scenario.minutes ?? 15)));
 const DAY1 = Date.UTC(2026, 10, 1, 19, 0); // an autumn evening, 7 pm; the weather follows the clock
 const at = (day: number) => DAY1 + (day - 1) * 86_400_000;
 
 const system = `You are a person trying a phone app. You are not a tester, designer or developer, and you know nothing about how the app was made.
 
 Who you are, and how you write:
-${persona.voice}
+${person.voice}
 
 How this works:
 - You hold the phone. Call look first, then use act for every single thing you do. Each act returns the next screen.
@@ -59,7 +63,7 @@ How this works:
 writeFileSync(join(out, 'prompt.md'), system);
 
 const phone = new Phone(opt('url', 'http://localhost:8090'), out, knobs as any);
-await phone.start(at(days[0]));
+await phone.start(at(days[0]), scenario.state);
 const phoneUrl = phone.serve();
 const mcp = join(out, 'mcp.json');
 writeFileSync(mcp, JSON.stringify({ mcpServers: { panel: { command: 'bun', args: [new URL('./server.ts', import.meta.url).pathname], env: { PANEL_PHONE: phoneUrl } } } }));
@@ -88,7 +92,7 @@ function session(day: number, opening: string): Promise<{ cost: number; seconds:
   claude.stdin.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: opening }] } })}\n`);
   return new Promise((done) => {
     let cost = 0, seconds = 0, reason: string | undefined;
-    const deadline = setTimeout(() => { reason = 'time is up'; say(`${tag} time is up`); claude.kill('SIGTERM'); }, Number(opt('minutes', '15')) * 60_000);
+    const deadline = setTimeout(() => { reason = 'time is up'; say(`${tag} time is up`); claude.kill('SIGTERM'); }, minutes * 60_000);
     createInterface({ input: claude.stdout }).on('line', (line) => {
       appendFileSync(join(out, `day${day}.claude.jsonl`), `${line}\n`);
       let ev: any;
@@ -118,9 +122,9 @@ for (const day of days) {
   const shown = day === days[0] ? [] : await phone.newDay(day, at(day));
   const before = steps().length;
   const opening = day === days[0]
-    ? `You just installed this app.${knobs.goal ? ` What you want from it: ${knobs.goal}.` : ''} Pick up the phone.`
+    ? `${scenario.situation}\n\nPick up the phone.`
     : [
-      `It's day ${day}, about 7 pm.`,
+      `It's day ${day}, about 7 pm. Why you have this app: ${scenario.situation.split('\n')[0]}`,
       `What you remember from before:\n${memory.join('\n')}`,
       shown.length ? `Your phone shows ${shown.length === 1 ? 'a notification' : 'notifications'} from the app:\n${shown.map((s) => `"${s}"`).join('\n')}` : 'There are no notifications from the app.',
       'Do you open the app? If you would, look at the phone and use it. If you would not, call give_up and say why.',
@@ -132,7 +136,7 @@ for (const day of days) {
   const ended: DayResult['ended'] = phone.ended ?? { end: s.reason === 'time is up' ? 'timeout' : 'error', reason: s.reason };
   results.push({
     day, ended, steps: today.filter((r) => r.action).length, cost: s.cost, seconds: s.seconds, notifications: shown,
-    checks: persona.checks.map((c) => ({ label: c.label, ...holds(state, c) })),
+    checks: scenario.checks.map((c) => ({ label: c.label, ...holds(state, c) })),
   });
   const how = ended.end === 'done' ? `stopped. ${(ended as End).summary ?? ''}` : `gave up. ${ended.reason ?? ''}`;
   memory.push(`Day ${day}: you ${how}${strongest.length ? ` You remember thinking: ${strongest.map((r) => `"${r.thought}"`).join(' ')}` : ''}`);
@@ -143,8 +147,9 @@ for (const day of days) {
 const claimed = results.some((r) => (r.ended as End).goal_met === true);
 const last = results.at(-1)?.checks ?? [];
 const passed = last.length > 0 && last.every((c) => c.ok);
-const verdict = last.length === 0 ? (claimed ? 'met (its word only)' : 'not met (its word only)') : claimed ? (passed ? 'verified' : 'overclaimed') : passed ? 'underclaimed' : 'not met';
-writeFileSync(join(out, 'result.json'), JSON.stringify({ persona: knobs.id, run, model, goal: knobs.goal, verdict, days: results, memory }, null, 1));
+const ran = results.some((r) => r.steps > 0 || r.ended.end === 'done' || r.ended.end === 'give_up');
+const verdict = !ran ? 'no run (the session failed)' : last.length === 0 ? (claimed ? 'met (its word only)' : 'not met (its word only)') : claimed ? (passed ? 'verified' : 'overclaimed') : passed ? 'underclaimed' : 'not met';
+writeFileSync(join(out, 'result.json'), JSON.stringify({ scenario: scenario.id, person: person.id, run, model, situation: scenario.situation, verdict, days: results, memory }, null, 1));
 say(`[${id}] verdict: ${verdict}; out: ${out}`);
 await phone.close();
 process.exit(0);

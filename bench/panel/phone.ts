@@ -49,6 +49,8 @@ export class Phone {
   day = 1;
   stepsToday = 0;
   ended: End | undefined;
+  /** The ids on screen after the last look: what the persona could have touched. */
+  shown: string[] = [];
   private seed: number;
   private t0 = Date.now();
 
@@ -62,7 +64,7 @@ export class Phone {
     return this.seed / 0x7fffffff;
   }
 
-  async start(at: number) {
+  async start(at: number, patch?: unknown) {
     const { chromium } = await import('playwright-core');
     let executablePath: string | undefined = process.env.VET_CHROME;
     try { executablePath ??= chromium.executablePath(); } catch {}
@@ -74,6 +76,8 @@ export class Phone {
     await this.page.goto(this.url, { waitUntil: 'load', timeout: 90_000 });
     await this.ready();
     await this.page.evaluate((t) => (window as any).__vet.clock.set(t), at);
+    // A scenario can start the app part way in (already welcomed, some progress): vet's `state` step.
+    if (patch) await this.page.evaluate((x) => (window as any).__vet.patch(x), patch);
     await this.page.waitForTimeout(800);
   }
 
@@ -144,6 +148,7 @@ export class Phone {
   async look(): Promise<{ text: string; image?: string }> {
     const p = this.page!;
     const els = await p.evaluate(scan, SEL);
+    this.shown = els.map((e) => e.id);
     const reading = this.knobs.reading ?? 'all';
     const words = await p.evaluate((r) => {
       const t = document.body.innerText.replace(/\n{2,}/g, '\n').trim();
@@ -242,7 +247,7 @@ export class Phone {
       t: +((Date.now() - this.t0) / 1000).toFixed(1), day: this.day, step: this.step, persona: this.knobs.id, path: new URL(p.url()).pathname,
       thought: a.thought, feel: a.feel, intensity: a.intensity, looking_at: a.looking_at,
       action: a.action, ref: a.ref, target: target?.name, hit, direction: a.direction, distance: a.distance, text: a.text, minutes: a.minutes, seconds: a.seconds,
-      result, changed, chaos, errors: this.errors.slice(errs), shot: view.image ? `shots/${this.shotName()}` : undefined,
+      result, changed, chaos, errors: this.errors.slice(errs), shown: this.shown, shot: view.image ? `shots/${this.shotName()}` : undefined,
     };
     appendFileSync(join(this.out, 'steps.jsonl'), `${JSON.stringify(rec)}\n`);
     const note = [

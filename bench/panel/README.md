@@ -1,45 +1,65 @@
-# Panel spike
+# Panel
 
-Synthetic user feedback: persona agents use the app through the web preview, over one or more days,
-and say what they think and feel at every step. Not a vet verb yet; if it earns its place it becomes
-`vet panel`. Internal tooling: a source of things to check, not proof of what real users do.
+Synthetic user feedback for the apps: people (persona agents) use an app through the web preview,
+over one or more days, saying what they think and feel at every step; code reads what they did; a
+designer agent turns it into a short ranked fix list; the hillclimb loop builds one and reruns the
+same people to compare. Opt-in and internal: nothing in vet's verbs loads it (a test holds that), so
+`affected`, `proof` and `gate` never start a model. A source of leads to check, not proof of what real
+users do.
 
-- `phone.ts`: the phone a persona holds, one phone-sized browser page kept for the whole run, so
-  saved state, the app's clock and its notifications carry from day to day. Elements get ids that hold
-  across screens (the test id, else the label) and are looked up again when acting; a stale id is
-  refused; every result names what the finger actually hit. Actions: tap, long_press, type, drag,
-  swipe, scroll, back, leave_app (hidden for N seconds while the clock moves), wait (phone set down,
-  app open), relaunch. Chaos knobs: `tapStyle: rage` repeats taps, `fat-finger` jitters them.
-  Every act goes to `steps.jsonl` as it happens; screenshots to `shots/d<day>-<step>.png` when the
-  screen changed.
-- `server.ts`: the persona's only tools, a stdio MCP server that forwards look, act (thought,
-  feeling and intensity required), done and give_up to the phone.
-- `run.ts`: one persona, one run, its days. Each day is a fresh `claude -p` session (Sonnet by
-  default) that remembers a short note from earlier days and sees the app's notifications, and may
-  decide not to open the app. After each day the app's state is read and the persona's `check:` lines
-  are tested, so "I did it" is marked verified, overclaimed, underclaimed or not met.
-- `round.ts`: every persona (or those named), `--runs` each (default 3), `-j` at a time (default 3),
-  then `summary.md`: verdicts, how each day ended, the strongest moments with screenshots, and
-  touches where nothing happened.
-- `persona.ts` and `personas/*.md`: front matter knobs (`goal`, `tapStyle`, `reading`, `patience`
-  steps a day, `seed`, `days`, repeated `check: path op value | meaning`) and who the person is,
-  with style rules and quoted examples of how they write.
-- `try.ts`: drives the phone and server with a scripted persona (no model) to check the plumbing.
+## Run a round
 
 ```sh
-# in the app (Driftlight): start the warm web server
-bun run vet server                       # http://localhost:8090
-# in vet: a whole round, then read .vet/panel/r2/summary.md
-bun bench/panel/round.ts --round r2 --url http://localhost:8090
-# smaller: two personas, one run each, Haiku
-bun bench/panel/round.ts --round r2-small --runs 1 --model haiku p2 p3
-# one persona run, its thoughts streaming
-bun bench/panel/run.ts bench/panel/personas/p2-rager.md --round r2 --run 1
+# in the app (Driftlight): the warm web server
+bun run vet server                                        # http://localhost:8090
+# in vet: see what a round would start, then run it, with the designer step
+bun bench/panel/round.ts --app driftlight --round r3 --plan
+bun bench/panel/round.ts --app driftlight --round r3 --designer --app-dir ../driftlight
+# read .vet/panel/r3/digest.md, then .vet/panel/r3/proposals.md
 ```
 
-Personas run with your Claude Code login from an empty directory (`--setting-sources local`, no
-slash commands, no auto memory), so they can't read the repo. On a Claude plan nothing is billed: the
-`$` claude prints is an API-price estimate, and runs count toward the plan's usage limits (Sonnet uses
-them faster than Haiku; a full round is 6 personas x 3 runs x 1 to 3 days of sessions). `--budget`
-passes `--max-budget-usd`, off by default. Needs Chromium for playwright-core (`VET_CHROME` to point
-at one).
+Every person-day is one `claude -p` session on your Claude Code login. On a Claude plan nothing is
+billed (the `$` claude prints is an API-price estimate); sessions count toward the plan's usage limits.
+`--plan` prints the sessions and starts none. To spend less: `--quick` (first day only, Haiku),
+`--scenario two-days`, `--people p2,p3`, or `-j 2`. Runs default to 1; use `--runs 2` or `3` to confirm
+a finding, since one run swings a lot.
+
+## In the hillclimb loop
+
+Every few cycles, or when asked:
+
+1. `round.ts --app <app> --round <name> --designer --app-dir <app>`: a round, its digest and
+   `proposals.md` (at most 5 fixes, each with evidence, the change, where, and how to prove it).
+2. Pick one fix, build it, `vet gate`, commit, as any other cycle.
+3. Rerun only the people and scenario that hit it, on a new round name, then compare:
+   `round.ts --app <app> --round <name>-after --scenario <s> --people <p,..> --runs 2` and
+   `compare.ts --before <name> --after <name>-after --about "<regex from Prove it>"`.
+   Keep the fix if it holds across people; say so in the commit.
+
+## Files
+
+- `people/*.md`: who uses the app, for any app. Knobs (`tapStyle`: careful, quick, rage, fat-finger;
+  `reading`: all, skim, none; `patience` steps a day; `seed`) and who they are and how they write,
+  with quoted examples. Includes buyers (`p7-buyer`, `p8-skeptic`) for paid offers.
+- `scenarios/<app>/*.md`: the situation, per app (`scenarios/any/` for an app without its own):
+  `people`, `days`, `minutes`, `state` (where the app starts, a `__vet.patch`), repeated
+  `check: path op value | meaning` on `__vet.state()`, then the situation in plain words.
+  Driftlight: `first-ten-minutes`, `two-days`, `plus-offer`.
+- `phone.ts`: the phone, one phone-sized page kept for a run's days (state, clock and notifications
+  carry over). Ids hold across screens (test id, else label), are looked up when acting, stale ones
+  are refused, results name what was hit. Actions: tap, long_press, type, drag, swipe, scroll, back,
+  leave_app, wait, relaunch.
+- `server.ts`: the person's only tools (look, act with a required thought, done, give_up), as a stdio
+  MCP server that forwards to the phone.
+- `run.ts`: one person in one scenario, its days; each day a fresh `claude -p` with a short memory
+  and the app's notifications. Writes `steps.jsonl`, `shots/`, `day<N>.state.json`, `result.json`
+  (verified, overclaimed, underclaimed or not met against the checks).
+- `signals.ts`: behaviour from the logs, by code: repeated and dead taps, refused and missed
+  touches, backs, errors, quits, coming back, things nobody touched.
+- `digest.ts`: the round's `digest.md`. `designer.ts`: `proposals.md` via `claude -p` (Opus, Read
+  only). `compare.ts`: before and after. `try.ts`: the plumbing with a scripted person, no model.
+
+People run from an empty directory with `--setting-sources local`, no slash commands and no auto
+memory, so they can't read the repo. Needs Chromium for playwright-core (`VET_CHROME` to point at
+one). Other apps: add `scenarios/<app>/` with checks on that app's `__vet.state()`; until then the
+`any` scenarios run with no checks.
