@@ -2,11 +2,14 @@
 //
 //   bun bench/panel/run.ts bench/panel/personas/p1-skimmer.md [--url http://localhost:8090] [--model haiku] [--budget 0.25]
 //
-// The persona gets no file, shell or web tools and none of the repo's CLAUDE.md (--bare): its only
-// tools are server.ts's look, act, done and give_up. Output in .vet/panel/<round>/<persona>/:
+// The persona gets no file, shell or web tools and none of your Claude Code setup (CLAUDE.md, skills,
+// plugins, hooks, memory): its only tools are server.ts's look, act, done and give_up. It does not use
+// --bare, which never reads a Claude login (it needs ANTHROPIC_API_KEY); instead it runs from an empty
+// directory with --setting-sources local and --disable-slash-commands, so an ordinary login works. Output in .vet/panel/<round>/<persona>/:
 // steps.jsonl (one line per act, written as it happens), shots/, claude.jsonl (the raw stream).
 import { spawn } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 
@@ -53,12 +56,16 @@ writeFileSync(mcp, JSON.stringify({
 }));
 
 const claude = spawn('claude', [
-  '-p', '--bare', '--model', opt('model', 'haiku'),
+  '-p', '--setting-sources', 'local', '--disable-slash-commands', '--model', opt('model', 'haiku'),
   '--system-prompt-file', join(out, 'prompt.md'),
   '--tools', '', '--mcp-config', mcp, '--strict-mcp-config', '--allowedTools', 'mcp__panel__look,mcp__panel__act,mcp__panel__done,mcp__panel__give_up',
   '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
   '--max-budget-usd', opt('budget', '0.25'), '--no-session-persistence',
-], { stdio: ['pipe', 'pipe', 'inherit'] });
+], {
+  stdio: ['pipe', 'pipe', 'inherit'],
+  cwd: mkdtempSync(join(tmpdir(), 'vet-panel-')), // empty, so no project CLAUDE.md or .claude/ is found
+  env: { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' },
+});
 
 const say = (s: string) => process.stdout.write(`${s}\n`);
 say(`[${id}] ${knobs.goal ?? ''}`);
