@@ -1,68 +1,68 @@
-// Runs a round: every persona (or the ones named), several runs each, a few at a time, then writes
-// .vet/panel/<round>/summary.md from what the runs left: verdicts against app state, how each day
-// ended, taps where nothing happened, and the strongest moments with their screenshots.
+// Runs a round: an app's scenarios, each with its people, several runs each, a few at a time; then the
+// digest (digest.ts) and, with --designer, the ranked fix list (designer.ts).
 //
-//   bun bench/panel/round.ts --round r2 [--runs 3] [-j 3] [--model sonnet] [--url u] [--days 1,2] [p2-rager p3-anxious]
-import { spawn } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+//   bun bench/panel/round.ts --app driftlight --round r3 [--scenario two-days] [--people p2,p3]
+//       [--runs 1] [-j 3] [--model sonnet] [--url u] [--quick] [--plan] [--designer --app-dir ../driftlight]
+//
+// Every person-day is one `claude -p` session, which counts toward a Claude plan's usage limits.
+// --plan prints how many sessions a round would start, and starts none. Runs default to 1; --runs 2 or 3
+// to confirm a finding. To spend less: --quick (first day only, Haiku), or fewer --people or --scenario.
+import { spawn, spawnSync } from 'node:child_process';
+import { readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-const args = process.argv.slice(2);
-const opt = (name: string, dflt: string) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : dflt; };
-const round = opt('--round', new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-'));
-const runs = Number(opt('--runs', '3'));
-const jobs = Number(opt('-j', '3'));
-const pass = ['--model', '--url', '--days', '--minutes', '--budget'].flatMap((f) => (args.includes(f) ? [f, opt(f, '')] : []));
-const flagged = new Set(['--round', '--runs', '-j', ...pass.filter((_, i) => i % 2 === 0)].flatMap((f) => [args.indexOf(f), args.indexOf(f) + 1]));
-const named = args.filter((a, i) => !a.startsWith('-') && !flagged.has(i));
-const dir = new URL('./personas/', import.meta.url).pathname;
-const personas = readdirSync(dir).filter((f) => f.endsWith('.md') && (named.length === 0 || named.some((n) => f.startsWith(n)))).map((f) => join(dir, f));
+import { writeDigest } from './digest';
+import { readScenario, scenariosFor } from './persona';
 
-const todo = personas.flatMap((p) => Array.from({ length: runs }, (_, i) => [p, i + 1] as const));
-const runner = new URL('./run.ts', import.meta.url).pathname;
-console.log(`round ${round}: ${personas.length} personas x ${runs} runs, ${jobs} at a time`);
+const args = process.argv.slice(2);
+const has = (f: string) => args.includes(f);
+const opt = (name: string, dflt: string) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : dflt; };
+const list = (name: string) => (opt(name, '') ? opt(name, '').split(',').map((s) => s.trim()).filter(Boolean) : []);
+const quick = has('--quick');
+const app = opt('--app', 'any');
+const round = opt('--round', new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-'));
+const runs = Number(opt('--runs', '1'));
+const jobs = Number(opt('-j', '3'));
+const model = opt('--model', quick ? 'haiku' : 'sonnet');
+const here = new URL('.', import.meta.url).pathname;
+const people = readdirSync(join(here, 'people')).filter((f) => f.endsWith('.md')).map((f) => f.replace(/\.md$/, '')).sort();
+
+const wantScenarios = list('--scenario');
+const wantPeople = list('--people');
+const scenarios = scenariosFor(join(here, 'scenarios'), app).filter((f) => wantScenarios.length === 0 || wantScenarios.some((w) => f.endsWith(`/${w}.md`)));
+if (!scenarios.length) throw new Error(`no scenarios for ${app}${wantScenarios.length ? ` named ${wantScenarios.join(', ')}` : ''} in ${join(here, 'scenarios')}`);
+
+type Job = { scenario: string; person: string; run: number; days: number[] };
+const todo: Job[] = [];
+for (const file of scenarios) {
+  const s = readScenario(file);
+  const who = (s.people === 'all' ? people : s.people).filter((p) => wantPeople.length === 0 || wantPeople.some((w) => p.startsWith(w)));
+  const days = quick ? s.days.slice(0, 1) : s.days;
+  for (const person of who) for (let run = 1; run <= runs; run++) todo.push({ scenario: file, person, run, days });
+}
+const sessions = todo.reduce((n, j) => n + j.days.length, 0);
+console.log(`round ${round} (${app}, ${model}): ${todo.length} runs, ${sessions} claude -p sessions, ${jobs} at a time`);
+for (const j of todo) console.log(`  ${j.scenario.split('/').at(-1)?.replace('.md', '')}.${j.person}-${j.run}: day ${j.days.join(',')}`);
+if (has('--plan')) process.exit(0);
+
+const pass = ['--url', '--minutes', '--budget'].flatMap((f) => (has(f) ? [f, opt(f, '')] : []));
+const runner = join(here, 'run.ts');
 async function worker() {
-  for (let next = todo.shift(); next; next = todo.shift()) {
-    const [p, n] = next;
-    await new Promise<void>((done) => spawn('bun', [runner, p, '--round', round, '--run', String(n), ...pass], { stdio: 'inherit' }).on('exit', () => done()));
+  for (let j = todo.shift(); j; j = todo.shift()) {
+    const job = j;
+    await new Promise<void>((done) => {
+      spawn('bun', [
+        runner, join(here, 'people', `${job.person}.md`), '--scenario', job.scenario, '--round', round, '--run', String(job.run),
+        '--days', job.days.join(','), '--model', model, ...pass,
+      ], { stdio: 'inherit' }).on('exit', () => done());
+    });
   }
 }
 await Promise.all(Array.from({ length: jobs }, worker));
 
-// The summary: counts and quotes, built by code; a designer agent (or a person) reads this first.
 const base = resolve('.vet/panel', round);
-const rows: string[] = [];
-const moments: { i: number; line: string }[] = [];
-const dead: string[] = [];
-for (const d of readdirSync(base).sort()) {
-  const res = join(base, d, 'result.json');
-  if (!existsSync(res)) continue;
-  const r = JSON.parse(readFileSync(res, 'utf8'));
-  const days = r.days.map((x: any) => `d${x.day} ${x.ended.end}${x.ended.end === 'give_up' ? ` ("${String(x.ended.reason ?? '').slice(0, 60)}")` : ''}, ${x.steps} steps`).join('; ');
-  const checks = (r.days.at(-1)?.checks ?? []).map((c: any) => `${c.ok ? 'yes' : 'no'}: ${c.label}`).join('; ');
-  rows.push(`| ${d} | ${r.verdict} | ${days} | ${checks || '-'} |`);
-  const log = join(base, d, 'steps.jsonl');
-  const steps = (existsSync(log) ? readFileSync(log, 'utf8') : '').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
-  for (const s of steps) {
-    if (!s.action) continue;
-    if (s.intensity >= 4) moments.push({ i: s.intensity, line: `- **${d} d${s.day} step ${s.step}**, ${s.feel} ${s.intensity}: "${s.thought}" (${s.action}${s.target ? ` "${s.target}"` : ''}; screen before: ${steps.find((x) => x.step === s.step - 1)?.shot ?? 'first'})` });
-    if (s.changed === false && ['tap', 'drag', 'swipe', 'type', 'long_press'].includes(s.action)) dead.push(`- ${d} d${s.day} step ${s.step}: ${s.action} "${s.target ?? s.ref}"${s.hit && s.hit !== s.target ? ` (landed on "${s.hit}")` : ''}${s.result !== 'ok' ? `: ${s.result}` : ''}`);
-  }
+console.log(`digest: ${writeDigest(base)}`);
+if (has('--designer')) {
+  const r = spawnSync('bun', [join(here, 'designer.ts'), '--round', round, ...(has('--app-dir') ? ['--app-dir', opt('--app-dir', '')] : [])], { stdio: 'inherit' });
+  if (r.status !== 0) console.error('the designer step failed; run bench/panel/designer.ts again');
 }
-writeFileSync(join(base, 'summary.md'), [
-  `# Panel round ${round}`,
-  '',
-  '| Run | Goal (against app state) | Days | Checks at the end |',
-  '| --- | --- | --- | --- |',
-  ...rows,
-  '',
-  '## Strongest moments (intensity 4 and 5)',
-  '',
-  ...(moments.sort((a, b) => b.i - a.i).map((m) => m.line).slice(0, 40)),
-  '',
-  '## Touches where nothing happened',
-  '',
-  ...(dead.length ? dead : ['- none']),
-  '',
-].join('\n'));
-console.log(`summary: ${join(base, 'summary.md')}`);

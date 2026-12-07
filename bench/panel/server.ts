@@ -40,7 +40,7 @@ const tools = [
   {
     name: 'done',
     description: 'You are finished for now (you got what you came for, or you are happy to stop). Ends this session.',
-    inputSchema: { type: 'object', additionalProperties: false, required: ['summary', 'goal_met', ...Object.keys(feeling)], properties: { ...feeling, summary: { type: 'string', description: 'In your own words: how was it, what you liked, what bothered you, would you come back' }, goal_met: { type: 'boolean' } } },
+    inputSchema: { type: 'object', additionalProperties: false, required: ['summary', 'goal_met', ...Object.keys(feeling)], properties: { ...feeling, summary: { type: 'string', description: 'In your own words: how was it, what you liked, what bothered you, would you come back' }, goal_met: { type: 'boolean' }, would_pay: { type: 'string', description: 'If money came up: exactly what you would pay for, or "nothing"' } } },
   },
   {
     name: 'give_up',
