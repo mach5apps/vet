@@ -196,13 +196,17 @@ wait 500                reload                  state {"prefs":{"welcomed":true}
 shot beacon-running      clock at 2026-03-02T09:00:00Z
 label scene "beacon at"  enabled buy-kettle      disabled buy-kettle
 checked offer-yearly     unchecked offer-yearly
+swipe row-0 left
 expect game.lumens == 6  expect timer.away == false   expect radio.unread > 0
 ```
 
 `clock`, `state` and `expect` need hooks in the app's dev build, on `window.__vet`:
 `clock.advance(ms)`, `clock.set(at)`, `patch(partial)` and `state()` (Driftlight's:
 `src/state/store.ts`); on a device they are deep links instead (see Device runs). `expect` waits up to 3 s for the state to match, then fails with what it
-found. After each action (`tap`, `type`, `state`, `clock`, `hide`, `show`) and before a `reload`,
+found. `swipe <target> left|right|up|down` drags a finger across the element's middle on a device: `swipe
+row-0 left` uncovers an action a row keeps under it. The browser has no swipe (a mouse drag across
+a button is a click), so there it only checks the element is there: the app's web stand-in should
+show what the swipe uncovers. After each action (`tap`, `swipe`, `type`, `state`, `clock`, `hide`, `show`) and before a `reload`,
 vet waits for the app's URL to hold still for a few frames, so a tap that navigates has landed
 before the next step: a `reload` reloads the screen the tap went to. A flow may start with `# screens: a, b` to run whenever those screens do; without it, vet
 runs the flow when a file that draws one of its test ids is affected.

@@ -172,6 +172,7 @@ export function maestroFlow(name: string, lines: string[], t: MaestroTarget): st
         break;
       }
       case 'tap': out.push(reach(s.target), '- tapOn:', sel(s.target)); break;
+      case 'swipe': out.push(reach(s.target), '- swipe:', '    from:', sel(s.target, undefined, 6), `    direction: ${s.dir.toUpperCase()}`); break;
       case 'see':
         if ('id' in s.target && s.text !== undefined) out.push(...seeWithin(s.target.id, s.text));
         else out.push('- assertVisible:', sel(s.target, s.text));

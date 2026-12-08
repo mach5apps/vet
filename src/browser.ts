@@ -141,6 +141,11 @@ export async function run(cfg: Loaded, s: Session, step: Step): Promise<void> {
       }
       return;
     }
+    case 'swipe':
+      // A browser has no swipe (a mouse drag across a button is a click): it checks the element is
+      // there, and the app's web stand-in shows what the swipe uncovers on a phone.
+      await locate(page, step.target).waitFor({ state: 'visible' });
+      return;
     case 'gone':
       await locate(page, step.target).waitFor({ state: 'hidden' });
       return;
