@@ -399,7 +399,9 @@ native: {
 `hide` → the home button, `show` → back to the app). `see x "text"` and `label x "text"` match an
 element with that id whose text or accessibility label contains the text. For `see`, as on the
 web, the text may be on one of the element's children: on Android a View with a test id has no
-text of its own. Text matches across lines. `wait` only waits for
+text of its own. Text matches across lines. A phone shows one screenful, so `see`, `label`,
+`enabled`, `disabled`, `checked` and `unchecked` scroll to their element first, as `tap` and `type`
+do (`gone` doesn't). `wait` only waits for
 animations to end. `shot <name>` compares the screen against `<baselines>/<platform>/<name>.png`
 (below `threshold` fails); with `--record` it writes that file, and with no baseline yet it only
 captures. Baselines depend on the device, so record and compare on the same emulator or simulator.
