@@ -55,31 +55,65 @@ const sel = (t: Target, contains?: string, indent = 4) => {
 /**
  * `see <id> "<text>"`: the element holds the text itself, or one of its children does. On the web
  * an element's text includes its children's; on Android a React Native View with a testID has no
- * text of its own, and the text is on a child. Maestro has no "or", so: when the element doesn't
- * hold it itself, a child must, and the pair is retried so either shape may appear late.
+ * text of its own, and the text is on a child. Maestro has no "or", so the element's own text is
+ * checked first, with a condition that returns as soon as it's true, and a child's only when it
+ * isn't. (Checking "not on the element itself" first waits ~7 s for it to go away, and a message
+ * shown for a few seconds is gone by then: vet#34.)
  */
 const seeWithin = (id: string, text: string) => [
-  '- retry:',
-  '    maxRetries: 2',
+  '- runFlow:',
+  '    when:',
+  '      visible:',
+  `        id: ${q(id)}`,
+  `        text: ${holding(text)}`,
   '    commands:',
-  '      - runFlow:',
-  '          when:',
-  '            notVisible:',
-  `              id: ${q(id)}`,
-  `              text: ${holding(text)}`,
-  '          commands:',
-  '            - assertVisible:',
-  `                id: ${q(id)}`,
-  '                containsDescendants:',
-  `                  - text: ${holding(text)}`,
+  '      - evalScript: ${output.vetSaw = true}',
+  '- runFlow:',
+  '    when:',
+  '      true: ${!output.vetSaw}',
+  '    commands:',
+  '      - assertVisible:',
+  `          id: ${q(id)}`,
+  '          containsDescendants:',
+  `            - text: ${holding(text)}`,
+  '- evalScript: ${output.vetSaw = false}',
 ];
 
 /**
  * Scrolls until the target is on screen, as Playwright does before it acts on an element: Maestro
  * only finds what is on screen, so a button below the fold (or under the keyboard) is "not found".
- * Returns at once when it is already there.
+ * First it waits up to 3 s for the target where it is: a screen still opening after a tap would
+ * otherwise be scrolled before it draws, past a target at its top (Maestro only scrolls down). The
+ * scroll stops as soon as the target shows, so its timeout only bounds a long way down: on an
+ * emulator's debug build each swipe and look takes about 2 s, and a list's 50th row took over 30 s
+ * (vet#27).
  */
-const reach = (t: Target) => ['- scrollUntilVisible:', '    element:', sel(t, undefined, 6), '    timeout: 10000'].join('\n');
+const reachOnly = (t: Target) =>
+  [
+    '- extendedWaitUntil:',
+    '    visible:',
+    sel(t, undefined, 6),
+    '    timeout: 3000',
+    '    optional: true',
+    '- scrollUntilVisible:',
+    '    element:',
+    sel(t, undefined, 6),
+    '    timeout: 60000',
+  ].join('\n');
+
+/**
+ * Before scrolling, after the flow has typed: Maestro swipes from the middle of the screen, where an
+ * Android keyboard is, so the swipe lands on its keys and the page never moves (vet#35). vet device
+ * hides the keyboard, when it is up, with Escape: Maestro's hideKeyboard presses Back, which also
+ * left the screen in a React Native app.
+ */
+/** How many characters `type` erases before it types: more than a field in a flow holds. */
+const ERASE = 500;
+
+/** Before `type` erases: vet device moves the cursor to the end of the field (Ctrl+End). */
+const FIELD_END = ['- runFlow:', '    when:', '      platform: Android', '    commands:', '      - runScript: _vet/field-end.js'];
+
+const HIDE_KEYBOARD = ['- runFlow:', '    when:', '      platform: Android', '    commands:', '      - runScript: _vet/keyboard.js'];
 
 /** A vet link: the app's dev build acts on it and stays on the screen it was on. */
 export const vetLink = (scheme: string, command: string, params: Record<string, string | number> = {}) => {
@@ -160,13 +194,23 @@ export function supportFlows(t: MaestroTarget): Record<string, string> {
 export function maestroFlow(name: string, lines: string[], t: MaestroTarget): string {
   const out = [`appId: ${t.appId}`, `name: ${q(name)}`, '---', '- runFlow: _vet/launch.yaml'];
   let expects = 0;
+  /** The route last opened, for `reload` to come back to ('' for the first screen). */
+  let route = '';
+  /** Whether a keyboard may be up: the flow has typed since it last opened a screen. */
+  let typed = false;
   const link = (command: string, params?: Record<string, string | number>) => out.push(...openLink(vetLink(t.scheme, command, params)));
+  const reach = (target: Target) => {
+    if (typed && t.vetUrl) out.push(...HIDE_KEYBOARD);
+    return reachOnly(target);
+  };
   for (const [i, line] of lines.entries()) {
     const s = parseStep(line);
     out.push(`# ${line}`);
     switch (s.kind) {
       case 'open': {
         const path = s.route.replace(/^\//, '');
+        route = path;
+        typed = false;
         // The launch has already opened the first screen.
         if (path !== '' || i > 0) out.push(...openLink(`${t.scheme}://${path}`));
         break;
@@ -181,7 +225,14 @@ export function maestroFlow(name: string, lines: string[], t: MaestroTarget): st
         break;
       case 'gone': out.push('- assertNotVisible:', sel(s.target)); break;
       case 'label': out.push(reach(s.target), '- assertVisible:', sel(s.target, s.text)); break;
-      case 'type': out.push(reach(s.target), '- tapOn:', sel(s.target), '- eraseText', `- inputText: ${q(s.text)}`); break;
+      case 'type':
+        // Maestro erases backwards from the cursor, which the tap put where it landed, and 50
+        // characters unless told more: the cursor goes to the end first (vet device, on Android).
+        out.push(reach(s.target), '- tapOn:', sel(s.target));
+        if (t.vetUrl) out.push(...FIELD_END);
+        out.push('- eraseText:', `    charactersToErase: ${ERASE}`, `- inputText: ${q(s.text)}`);
+        typed = true;
+        break;
       case 'enabled':
       case 'disabled':
         out.push(reach(s.target), '- assertVisible:', sel(s.target), `    enabled: ${s.kind === 'enabled'}`);
@@ -191,7 +242,13 @@ export function maestroFlow(name: string, lines: string[], t: MaestroTarget): st
         out.push(reach(s.target), '- assertVisible:', sel(s.target), `    checked: ${s.kind === 'checked'}`);
         break;
       case 'wait': out.push('- waitForAnimationToEnd:', `    timeout: ${s.ms}`); break;
-      case 'reload': out.push('- runFlow: _vet/relaunch.yaml'); break;
+      // A page reload keeps its route; a relaunch starts on the first screen, so the flow's last
+      // route opens again (vet#16). A screen reached by taps since can't be known: open it.
+      case 'reload':
+        out.push('- runFlow: _vet/relaunch.yaml');
+        if (route !== '') out.push(...openLink(`${t.scheme}://${route}`));
+        typed = false;
+        break;
       case 'hide': out.push('- pressKey: home'); break;
       case 'show': out.push('- launchApp:', '    stopApp: false'); break;
       case 'clock': link('clock', { advance: s.ms }); break;
@@ -217,6 +274,16 @@ export function maestroFlow(name: string, lines: string[], t: MaestroTarget): st
  * Waits for the app's answer to one expect (vet's server holds the request until it comes) and
  * fails the flow with the app's message. Maestro runs it with its own `http` and `json`.
  */
+/** Asks vet device to put the keyboard away, if it is up, before a scroll (see HIDE_KEYBOARD). */
+const KEYBOARD_SCRIPT = `// Written by vet: vet device hides the device's keyboard, if it is up. VET_URL comes from vet device.
+http.post(VET_URL + '/keyboard/hide', { body: '{}' });
+`;
+
+/** Asks vet device to move the cursor to the end of the field, before `type` erases (see FIELD_END). */
+const FIELD_END_SCRIPT = `// Written by vet: vet device moves the cursor to the end of the focused field. VET_URL comes from vet device.
+http.post(VET_URL + '/field/end', { body: '{}' });
+`;
+
 const EXPECT_SCRIPT = `// Written by vet: the app's answer to an expect step. VET_URL comes from vet device, EXPECT_ID from the step.
 const res = http.get(VET_URL + '/expect/' + encodeURIComponent(EXPECT_ID));
 const answer = json(res.body);
@@ -250,6 +317,8 @@ export function maestroFiles(flows: Record<string, string[]>, t: MaestroTarget):
   const files: Record<string, string> = {};
   for (const [f, text] of Object.entries(supportFlows(t))) files[join('_vet', f)] = text;
   files[join('_vet', 'expect.js')] = EXPECT_SCRIPT;
+  files[join('_vet', 'keyboard.js')] = KEYBOARD_SCRIPT;
+  files[join('_vet', 'field-end.js')] = FIELD_END_SCRIPT;
   for (const [name, lines] of Object.entries(flows)) files[`${name}.yaml`] = maestroFlow(name, lines, t);
   return files;
 }

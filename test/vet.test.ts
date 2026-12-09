@@ -8,8 +8,9 @@ import { init } from '../src/init';
 import { findConflicts } from '../src/conflicts';
 import { planFor, planFromGit } from '../src/plan';
 import { parseFlow, parseStep } from '../src/steps';
+import { flowJob } from '../src/screens';
 import { maestroFlow, supportFlows, vetLink } from '../src/maestro';
-import { answerServer, deviceRun, DeviceSetupError, handWritten, nativeApp, readJunit, stalledResults } from '../src/device';
+import { answerServer, deviceFlows, deviceRun, DeviceSetupError, handWritten, nativeApp, readJunit, stalledResults } from '../src/device';
 
 describe('steps', () => {
   test('parse', () => {
@@ -27,6 +28,12 @@ describe('steps', () => {
     expect(f.screens).toEqual(['beacon', 'done']);
     expect(f.lines).toEqual(['open /', 'tap start']);
   });
+
+  test('a flow may say where it runs (vet#38)', () => {
+    expect(parseFlow('# platforms: web\nopen /\n').platforms).toEqual(['web']);
+    expect(parseFlow('# platforms: web, Android\nopen /\n').platforms).toEqual(['web', 'android']);
+    expect(parseFlow('open /\n').platforms).toBeUndefined();
+  });
 });
 
 describe('maestro', () => {
@@ -38,41 +45,47 @@ describe('maestro', () => {
     expect(y).toContain('openLink: "x://settings"');
     expect(y).toContain('id: "reset"');
     expect(y).toContain('text: "(?s).*Reset progress\\\\?.*"');
-    expect(y).toContain('- eraseText\n- inputText: "90"');
+    expect(y).toContain('- eraseText:\n    charactersToErase: 500\n- inputText: "90"');
   });
 
   test('swipe <target> <way>: reached, then swiped from the element', () => {
     const y = maestroFlow('f', ['swipe row-0 left'], t);
-    expect(y).toContain('- scrollUntilVisible:\n    element:\n      id: "row-0"\n    timeout: 10000\n- swipe:\n    from:\n      id: "row-0"\n    direction: LEFT');
+    expect(y).toContain('- scrollUntilVisible:\n    element:\n      id: "row-0"\n    timeout: 60000\n- swipe:\n    from:\n      id: "row-0"\n    direction: LEFT');
     expect(() => maestroFlow('f', ['swipe row-0 sideways'], t)).toThrow('swipe takes a target and a way');
   });
 
   test('see <id> "text" passes when the text is on the element or on one of its children', () => {
     const y = maestroFlow('f', ['see place-visit-0 "Ask for it spicy."'], t);
-    // The element's own text first; when it isn't there, a child's.
+    // The element's own text first, a check that returns as soon as it's true (vet#34: a check that
+    // waits for it to go away cost ~7 s, and a message gone by then failed); a child's after.
     expect(y).toContain(
       [
-        '- retry:',
-        '    maxRetries: 2',
+        '- runFlow:',
+        '    when:',
+        '      visible:',
+        '        id: "place-visit-0"',
+        '        text: "(?s).*Ask for it spicy\\\\..*"',
         '    commands:',
-        '      - runFlow:',
-        '          when:',
-        '            notVisible:',
-        '              id: "place-visit-0"',
-        '              text: "(?s).*Ask for it spicy\\\\..*"',
-        '          commands:',
-        '            - assertVisible:',
-        '                id: "place-visit-0"',
-        '                containsDescendants:',
-        '                  - text: "(?s).*Ask for it spicy\\\\..*"',
+        '      - evalScript: ${output.vetSaw = true}',
+        '- runFlow:',
+        '    when:',
+        '      true: ${!output.vetSaw}',
+        '    commands:',
+        '      - assertVisible:',
+        '          id: "place-visit-0"',
+        '          containsDescendants:',
+        '            - text: "(?s).*Ask for it spicy\\\\..*"',
+        '- evalScript: ${output.vetSaw = false}',
       ].join('\n'),
     );
+    expect(y).not.toContain('notVisible');
     // Without text, or by text alone, it is one assertion as before.
     expect(maestroFlow('f', ['see place-visit-0'], t)).toContain('- assertVisible:\n    id: "place-visit-0"\n');
   });
 
   test('on a device, see and the other checks scroll to their element first, as tap does', () => {
-    const scrollTo = (id: string) => `- scrollUntilVisible:\n    element:\n      id: "${id}"\n    timeout: 10000\n`;
+    const scrollTo = (id: string) =>
+      `- extendedWaitUntil:\n    visible:\n      id: "${id}"\n    timeout: 3000\n    optional: true\n- scrollUntilVisible:\n    element:\n      id: "${id}"\n    timeout: 60000\n`;
     for (const step of ['see far', 'see far "Hi"', 'label far "Hi"', 'enabled far', 'disabled far', 'checked far', 'unchecked far']) {
       const y = maestroFlow('f', [step], t);
       expect(y).toContain(`# ${step}\n${scrollTo('far')}`);
@@ -82,10 +95,24 @@ describe('maestro', () => {
     expect(maestroFlow('f', ['see "Saved"'], t)).toContain('- assertVisible:\n    text: "(?s).*Saved.*"\n');
   });
 
+  test('before scrolling, a step waits a moment for its target where it is: a screen still opening is not scrolled past it', () => {
+    expect(maestroFlow('f', ['tap menu'], t)).toContain(
+      '# tap menu\n- extendedWaitUntil:\n    visible:\n      id: "menu"\n    timeout: 3000\n    optional: true\n- scrollUntilVisible:\n    element:\n      id: "menu"\n    timeout: 60000\n- tapOn:',
+    );
+  });
+
+  test('type erases from the end of the field, wherever the tap put the cursor (vet device)', () => {
+    const y = maestroFlow('f', ['type note hi'], { ...t, vetUrl: 'http://127.0.0.1:9999' });
+    expect(y).toContain(
+      '- tapOn:\n    id: "note"\n- runFlow:\n    when:\n      platform: Android\n    commands:\n      - runScript: _vet/field-end.js\n- eraseText:\n    charactersToErase: 500\n',
+    );
+    expect(maestroFlow('f', ['type note hi'], t)).not.toContain('field-end');
+  });
+
   test('tap and type scroll their target into view first, as Playwright does', () => {
     const y = maestroFlow('f', ['tap save', 'type note hi'], t);
-    expect(y).toContain('- scrollUntilVisible:\n    element:\n      id: "save"\n    timeout: 10000\n- tapOn:\n    id: "save"');
-    expect(y).toContain('- scrollUntilVisible:\n    element:\n      id: "note"\n    timeout: 10000\n- tapOn:\n    id: "note"\n- eraseText');
+    expect(y).toContain('- scrollUntilVisible:\n    element:\n      id: "save"\n    timeout: 60000\n- tapOn:\n    id: "save"');
+    expect(y).toContain('- scrollUntilVisible:\n    element:\n      id: "note"\n    timeout: 60000\n- tapOn:\n    id: "note"\n- eraseText:\n    charactersToErase: 500');
   });
 
   test('the first open / is the launch itself', () => {
@@ -115,6 +142,29 @@ describe('maestro', () => {
     const links = y.split('\n').filter((l) => l.startsWith('- openLink:')).length;
     expect(links).toBe(2);
     expect(y.match(/- openLink: [^\n]+\n- runFlow:\n {4}when:\n {6}platform: iOS\n {6}visible: 'Open in \.\*'\n {4}commands:\n {6}- tapOn: 'Open'/g)?.length).toBe(2);
+  });
+
+  test('reload comes back to the route the flow last opened, as a page reload does (vet#16)', () => {
+    const y = maestroFlow('f', ['open /place/g:kin', 'tap edit', 'reload', 'see note'], t);
+    expect(y).toContain('# reload\n- runFlow: _vet/relaunch.yaml\n- openLink: "x://place/g:kin"\n');
+    // Never opened, or opened at the first screen: the relaunch is already there.
+    expect(maestroFlow('f', ['tap a', 'reload'], t).split('# reload\n')[1]).toBe('- runFlow: _vet/relaunch.yaml\n');
+    expect(maestroFlow('f', ['open /settings', 'open /', 'reload'], t).split('# reload\n')[1]).toBe('- runFlow: _vet/relaunch.yaml\n');
+  });
+
+  test('after typing, a step that scrolls has vet device put the keyboard away first (vet#35)', () => {
+    const at = { ...t, vetUrl: 'http://127.0.0.1:9999' };
+    const hide = ['- runFlow:', '    when:', '      platform: Android', '    commands:', '      - runScript: _vet/keyboard.js', '- extendedWaitUntil:'].join('\n');
+    const y = maestroFlow('f', ['tap a', 'type note hi', 'tap save', 'open /x', 'tap b'], at);
+    expect(y.split(hide).length).toBe(2);
+    expect(y).toContain(`# tap save\n${hide}`);
+    // Before any typing, and after a new screen opens, there's no keyboard to put away.
+    expect(y).toContain('# tap a\n- extendedWaitUntil:');
+    expect(y).toContain('# tap b\n- extendedWaitUntil:');
+    // Never Maestro's hideKeyboard: it presses Back, which leaves the screen.
+    expect(y).not.toContain('hideKeyboard');
+    // Without vet device to do it, nothing.
+    expect(maestroFlow('f', ['type note hi', 'tap save'], t)).not.toContain('keyboard.js');
   });
 
   test('reload relaunches keeping the save; hide and show leave and come back', () => {
@@ -170,6 +220,45 @@ describe('device', () => {
     await fetch(`http://127.0.0.1:${a.port}/expect/x.2`, { method: 'POST', body: '{"ok":true}' });
     expect(await (await fetch(`http://127.0.0.1:${a.port}/expect/x.2`)).json()).toEqual({ ok: true });
     a.stop();
+  });
+
+  test('a flow for phones only is skipped in the browser, before any page opens (vet#38)', async () => {
+    const job = flowJob({} as Parameters<typeof flowJob>[0], async () => { throw new Error('no page should open'); }, 'pins', '# platforms: android, ios\nopen /\n');
+    expect(await job.run()).toMatchObject({ ok: true, skipped: expect.stringContaining('android, ios') });
+  });
+
+  test("a flow marked for other platforms is left out of a device run, and said so (vet#38)", () => {
+    const all = { a: 'open /\n', web: '# platforms: web\nopen /\n', both: '# platforms: web, android\nopen /\n' };
+    expect(deviceFlows(all, [], 'android')).toEqual({ names: ['a', 'both'], left: ['web'] });
+    expect(deviceFlows(all, [], 'ios')).toEqual({ names: ['a'], left: ['web', 'both'] });
+    // Asked for by name: still left out, not an error.
+    expect(deviceFlows(all, ['web', 'a'], 'android')).toEqual({ names: ['a'], left: ['web'] });
+    expect(() => deviceFlows(all, ['nope'], 'android')).toThrow('No flow "nope"');
+  });
+
+  test('puts the keyboard away for a flow about to scroll, and says whether it was up (vet#35)', async () => {
+    let up = true;
+    let ends = 0;
+    const a = answerServer({
+      hideKeyboard: () => {
+        const was = up;
+        up = false;
+        return was;
+      },
+      fieldEnd: () => {
+        ends++;
+      },
+    });
+    const hide = async (port: number) => (await fetch(`http://127.0.0.1:${port}/keyboard/hide`, { method: 'POST' })).json();
+    expect(await hide(a.port)).toEqual({ hidden: true });
+    expect(await hide(a.port)).toEqual({ hidden: false });
+    await fetch(`http://127.0.0.1:${a.port}/field/end`, { method: 'POST' });
+    expect(ends).toBe(1);
+    a.stop();
+    // A device vet can't do it on (iOS): nothing.
+    const b = answerServer();
+    expect(await hide(b.port)).toEqual({ hidden: false });
+    b.stop();
   });
 
   test("reads Maestro's JUnit report, one result per flow", () => {

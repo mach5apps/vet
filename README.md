@@ -209,7 +209,11 @@ a button is a click), so there it only checks the element is there: the app's we
 show what the swipe uncovers. After each action (`tap`, `swipe`, `type`, `state`, `clock`, `hide`, `show`) and before a `reload`,
 vet waits for the app's URL to hold still for a few frames, so a tap that navigates has landed
 before the next step: a `reload` reloads the screen the tap went to. A flow may start with `# screens: a, b` to run whenever those screens do; without it, vet
-runs the flow when a file that draws one of its test ids is affected.
+runs the flow when a file that draws one of its test ids is affected. `# platforms: web` keeps a
+flow off `vet device`: use it for one that checks what a browser stand-in draws (a camera's
+placeholder, a fake answer), and say why on the next line. A device run lists the flows it left out.
+The other way round, `# platforms: android, ios` (or one of them) keeps a flow out of the browser,
+for what only a phone has: a native map's markers, tapped by their label (`tap "Zuni Café, 8.4"`).
 
 Everything vet runs is in one time zone, `timezone` in `vet.config.ts` (an IANA name, default
 `UTC`): the preview's browser, and `TZ` for the tests, the dev server and the build. So
@@ -365,7 +369,19 @@ Each flow starts from a clean install: `clearState` (and the keychain on iOS), t
 client's link to Metro (`exp+<slug>://expo-development-client/?url=…&disableOnboarding=1&__expo_disable_fab=1&__expo_disable_auto_launch=1`: no intro sheet, and no floating tools button or dev menu over the app), which
 also skips the dev menu's intro sheet. Launching first and linking second races the dev launcher,
 which then drops the link, so the link is the launch. It waits for `native.ready` and retries a
-launch that hangs. `reload` stops the app and starts it the same way without clearing it.
+launch that hangs. `reload` stops the app and starts it the same way without clearing it, then
+opens the flow's last `open` route again, as a page reload keeps its route. A screen the flow
+reached by taps since can't be known: `open` it after the `reload`.
+
+Before it acts on or checks an element, a step waits up to 3 s for it where it is (a screen still
+opening after a tap would otherwise be scrolled past a target at its top), then scrolls down until
+it is on screen (up to 60 s: each swipe and look takes about 2 s on an emulator's debug build).
+`type` moves the cursor to the end of the field (Ctrl+End, from vet device on Android: a tap leaves
+it where it landed), then erases up to 500 characters before it types (Maestro's own default is 50). Maestro swipes from the middle
+of the screen, where an Android keyboard sits, so after a `type` each scroll first has vet device put the keyboard away
+when it's up (`dumpsys input_method`), with Escape: Maestro's `hideKeyboard` presses Back, which
+also leaves the screen. `see <id> "text"` checks the element's own text first,
+then its children's.
 
 On Android 17 (SDK 37, the image agemu makes), a debug build can't reach Metro without
 `ACCESS_LOCAL_NETWORK`, and the dev launcher asks for it in a dialog over the app. Clearing the

@@ -266,17 +266,59 @@ function collectBaselines(outDir: string, baselines: string, log: (s: string) =>
 }
 
 /**
- * Where the app's dev build answers `expect` steps for one run: it POSTs to /expect/<id>, and the
- * flow's script GETs the same path, held open until the answer comes (or 8 s pass).
+ * The flows a device run runs: those asked for (all, when none are), less those whose
+ * `# platforms:` header doesn't name this platform, which are `left` (vet#38).
  */
-export function answerServer() {
+export function deviceFlows(all: Record<string, string>, asked: string[], platform: string): { names: string[]; left: string[] } {
+  const wanted = asked.length ? asked : Object.keys(all);
+  for (const n of wanted) if (!all[n]) throw new Setup(`No flow "${n}". Flows: ${Object.keys(all).join(', ')}`);
+  const runs = (n: string) => parseFlow(all[n]).platforms?.includes(platform) ?? true;
+  return { names: wanted.filter(runs), left: wanted.filter((n) => !runs(n)) };
+}
+
+/** What vet device does on the device for a flow, where it can (Android): see the routes in answerServer. */
+export interface DeviceKeys {
+  /** Puts the keyboard away if it's up; says whether it was. */
+  hideKeyboard(): boolean;
+  /** Moves the focused field's cursor to the end of its text. */
+  fieldEnd(): void;
+}
+
+/**
+ * Android's: the keyboard put away with Escape (Back would also leave the screen), and the cursor
+ * moved with Ctrl+End. The input dump is over 1 MB: filtered on the device.
+ */
+const androidKeys = (bin: string, device: string): DeviceKeys => ({
+  hideKeyboard() {
+    const up = /mInputShown=true/.test(adb(bin, ['-s', device, 'shell', 'dumpsys input_method | grep mInputShown']).out);
+    if (up) adb(bin, ['-s', device, 'shell', 'input', 'keyevent', '111']);
+    return up;
+  },
+  fieldEnd() {
+    adb(bin, ['-s', device, 'shell', 'input', 'keycombination', '113', '123']);
+  },
+});
+
+/**
+ * Where the app's dev build answers `expect` steps for one run: it POSTs to /expect/<id>, and the
+ * flow's script GETs the same path, held open until the answer comes (or 8 s pass). Where vet can
+ * act on the device (`keys`): POST /keyboard/hide puts the keyboard away for a flow about to scroll,
+ * and says whether it was up; POST /field/end moves the cursor to the end before `type` erases.
+ */
+export function answerServer(keys?: DeviceKeys) {
   const answers = new Map<string, unknown>();
   const waiting = new Map<string, (a: unknown) => void>();
   const server = Bun.serve({
     port: 0,
     hostname: '127.0.0.1',
     async fetch(req) {
-      const id = decodeURIComponent(new URL(req.url).pathname.replace(/^\/expect\//, ''));
+      const path = new URL(req.url).pathname;
+      if (path === '/keyboard/hide') return Response.json({ hidden: keys?.hideKeyboard() ?? false });
+      if (path === '/field/end') {
+        keys?.fieldEnd();
+        return Response.json({ ok: true });
+      }
+      const id = decodeURIComponent(path.replace(/^\/expect\//, ''));
       if (req.method === 'POST') {
         const a = await req.json().catch(() => ({ ok: false, message: 'the app sent an answer vet could not read' }));
         const w = waiting.get(id);
@@ -325,7 +367,8 @@ export async function deviceRun(cfg: Loaded, o: DeviceOptions): Promise<Result[]
     if (r.status !== 0) return [{ name: 'device before', ok: false, ms: Date.now() - started, findings: [], failing: 1, output: `${native.before.join(' ')} exited ${r.status}\n${(r.stdout ?? '') + (r.stderr ?? '')}`.trim() }];
   }
 
-  const answers = answerServer();
+  // Android's keyboard covers where Maestro scrolls (vet#35); the simulator's never does the same.
+  const answers = answerServer(o.platform === 'android' ? androidKeys(t.adb!, t.device) : undefined);
   const reversed: number[] = [];
   try {
     return await runFlows(cfg, o, t, { maestro, javaHome, answers, reversed, env, started });
@@ -364,8 +407,8 @@ async function agemuRun(cfg: Loaded, o: DeviceOptions, t: BuildTarget & { app: N
     const root = join(cfg.stateDir, 'device', o.platform);
     rmSync(root, { recursive: true, force: true });
     const all = flowFiles(cfg);
-    const names = o.flows.length ? o.flows : Object.keys(all);
-    for (const n of names) if (!all[n]) throw new Setup(`No flow "${n}". Flows: ${Object.keys(all).join(', ')}`);
+    const { names, left } = deviceFlows(all, o.flows, o.platform);
+    if (left.length) o.log(`left out on ${o.platform} (their # platforms: header): ${left.join(', ')}`);
     if (!o.flows.length && native.maestro && handWritten(resolve(cfg.appDir, native.maestro)).length) o.log(`agemu: the hand-written Maestro flows in ${native.maestro} don't run under agemu (run them with --driver maestro)`);
     o.log(`agemu: ${names.length} flow(s) on ${o.platform} ${id} (${o.release ? 'release build' : `dev build from ${devServer}`})`);
     const baselines = resolve(cfg.appDir, native.baselines ?? join(cfg.flows ?? 'flows', 'baselines'));
@@ -448,8 +491,8 @@ async function runFlows(cfg: Loaded, o: DeviceOptions, t: BuildTarget & { app: N
   rmSync(root, { recursive: true, force: true });
   mkdirSync(outDir, { recursive: true });
   const all = flowFiles(cfg);
-  const names = o.flows.length ? o.flows : Object.keys(all);
-  for (const n of names) if (!all[n]) throw new Setup(`No flow "${n}". Flows: ${Object.keys(all).join(', ')}`);
+  const { names, left } = deviceFlows(all, o.flows, o.platform);
+  if (left.length) o.log(`left out on ${o.platform} (their # platforms: header): ${left.join(', ')}`);
   const baselines = resolve(cfg.appDir, native.baselines ?? join(cfg.flows ?? 'flows', 'baselines'));
   const mt: MaestroTarget = { ...app, devServer, ready: native.ready, platform: o.platform, flowDir, vetUrl, baselines: { dir: baselines, record: !!o.record, threshold: native.threshold ?? 97 } };
   const files = maestroFiles(Object.fromEntries(names.map((n) => [n, parseFlow(all[n]).lines])), mt);
@@ -459,6 +502,10 @@ async function runFlows(cfg: Loaded, o: DeviceOptions, t: BuildTarget & { app: N
   }
   const extra = o.flows.length || !native.maestro ? [] : handWritten(resolve(cfg.appDir, native.maestro));
   const flowsToRun = [...names.map((n) => join(flowDir, `${n}.yaml`)), ...extra];
+  if (!flowsToRun.length) {
+    o.log(`no flows to run on ${o.platform}`);
+    return [];
+  }
 
   // What hand-written flows need to start the same build the same way.
   const params: Record<string, string> = {
