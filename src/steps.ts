@@ -121,9 +121,14 @@ export function parseStep(line: string): Step {
   }
 }
 
-/** A .flow file: steps, one per line; "#" starts a comment; "# screens: a, b" names what it covers. */
-export function parseFlow(text: string): { steps: Step[]; lines: string[]; screens: string[] } {
-  const screens = /^#\s*screens:\s*(.+)$/m.exec(text)?.[1].split(',').map((s) => s.trim()).filter(Boolean) ?? [];
+/**
+ * A .flow file: steps, one per line; "#" starts a comment; "# screens: a, b" names what it covers;
+ * "# platforms: web" says where it runs, when not everywhere (a check of a browser stand-in, say).
+ */
+export function parseFlow(text: string): { steps: Step[]; lines: string[]; screens: string[]; platforms?: string[] } {
+  const list = (header: string) => new RegExp(`^#\\s*${header}:\\s*(.+)$`, 'm').exec(text)?.[1].split(',').map((s) => s.trim()).filter(Boolean);
+  const screens = list('screens') ?? [];
+  const platforms = list('platforms')?.map((p) => p.toLowerCase());
   const lines = text.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
-  return { steps: lines.map(parseStep), lines, screens };
+  return { steps: lines.map(parseStep), lines, screens, ...(platforms ? { platforms } : {}) };
 }
