@@ -31,7 +31,9 @@ export function flowJob(cfg: Loaded, url: Url, name: string, text: string): Job 
   return {
     name: `flow ${name}`,
     async run() {
-      const { steps, lines } = parseFlow(text);
+      const { steps, lines, platforms } = parseFlow(text);
+      // A flow for phones only (`# platforms: android`, say) has nothing to check in the browser.
+      if (platforms && !platforms.includes('web')) return { ok: true, findings: [], skipped: `its # platforms: header is ${platforms.join(', ')}: run it with vet device` };
       const s = await open(cfg, await at(url));
       try {
         if (steps[0]?.kind !== 'open') await run(cfg, s, { kind: 'open', route: '/' });

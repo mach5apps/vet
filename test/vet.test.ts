@@ -8,6 +8,7 @@ import { init } from '../src/init';
 import { findConflicts } from '../src/conflicts';
 import { planFor, planFromGit } from '../src/plan';
 import { parseFlow, parseStep } from '../src/steps';
+import { flowJob } from '../src/screens';
 import { maestroFlow, supportFlows, vetLink } from '../src/maestro';
 import { answerServer, deviceFlows, deviceRun, DeviceSetupError, handWritten, nativeApp, readJunit, stalledResults } from '../src/device';
 
@@ -219,6 +220,11 @@ describe('device', () => {
     await fetch(`http://127.0.0.1:${a.port}/expect/x.2`, { method: 'POST', body: '{"ok":true}' });
     expect(await (await fetch(`http://127.0.0.1:${a.port}/expect/x.2`)).json()).toEqual({ ok: true });
     a.stop();
+  });
+
+  test('a flow for phones only is skipped in the browser, before any page opens (vet#38)', async () => {
+    const job = flowJob({} as Parameters<typeof flowJob>[0], async () => { throw new Error('no page should open'); }, 'pins', '# platforms: android, ios\nopen /\n');
+    expect(await job.run()).toMatchObject({ ok: true, skipped: expect.stringContaining('android, ios') });
   });
 
   test("a flow marked for other platforms is left out of a device run, and said so (vet#38)", () => {

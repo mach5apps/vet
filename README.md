@@ -212,6 +212,8 @@ before the next step: a `reload` reloads the screen the tap went to. A flow may 
 runs the flow when a file that draws one of its test ids is affected. `# platforms: web` keeps a
 flow off `vet device`: use it for one that checks what a browser stand-in draws (a camera's
 placeholder, a fake answer), and say why on the next line. A device run lists the flows it left out.
+The other way round, `# platforms: android, ios` (or one of them) keeps a flow out of the browser,
+for what only a phone has: a native map's markers, tapped by their label (`tap "Zuni Café, 8.4"`).
 
 Everything vet runs is in one time zone, `timezone` in `vet.config.ts` (an IANA name, default
 `UTC`): the preview's browser, and `TZ` for the tests, the dev server and the build. So
