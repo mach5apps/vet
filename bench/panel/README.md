@@ -44,7 +44,8 @@ Every few cycles, or when asked:
 - `scenarios/<app>/*.md`: the situation, per app (`scenarios/any/` for an app without its own):
   `people`, `days`, `minutes`, `state` (where the app starts, a `__vet.patch`), repeated
   `check: path op value | meaning` on `__vet.state()`, then the situation in plain words.
-  Driftlight: `first-ten-minutes`, `two-days`, `plus-offer`.
+  Driftlight: `first-ten-minutes`, `two-days`, `plus-offer`, `radio-weeks` (three weeks in, the Radio
+  unopened for two days; its state comes from Driftlight's `bun run test/pacing/attention.ts save 23 3 3`).
 - `phone.ts`: the phone, one phone-sized page kept for a run's days (state, clock and notifications
   carry over). Ids hold across screens (test id, else label), are looked up when acting, stale ones
   are refused, results name what was hit. Actions: tap, long_press, type, drag, swipe, scroll, back,
