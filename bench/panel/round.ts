@@ -2,13 +2,18 @@
 // digest (digest.ts) and, with --designer, the ranked fix list (designer.ts).
 //
 //   bun bench/panel/round.ts --app driftlight --round r3 [--scenario two-days] [--people p2,p3]
-//       [--runs 1] [-j 3] [--model sonnet] [--url u] [--quick] [--plan] [--designer --app-dir ../driftlight]
+//       [--runs 1] [-j n] [--model sonnet] [--url u] [--quick] [--plan] [--designer --app-dir ../driftlight]
 //
 // Every person-day is one `claude -p` session, which counts toward a Claude plan's usage limits.
 // --plan prints how many sessions a round would start, and starts none. Runs default to 1; --runs 2 or 3
 // to confirm a finding. To spend less: --quick (first day only, Haiku), or fewer --people or --scenario.
+//
+// Each job is a claude -p, its MCP bridge and a headless Chromium, next to the app's web server: about
+// 2 GB. -j defaults to one job per 8 GB of RAM, at most 3, so an 8 GB laptop runs one at a time (three
+// at once ran one out of memory). Pass -j to choose.
 import { spawn, spawnSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
+import { totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { writeDigest } from './digest';
@@ -22,7 +27,8 @@ const quick = has('--quick');
 const app = opt('--app', 'any');
 const round = opt('--round', new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-'));
 const runs = Number(opt('--runs', '1'));
-const jobs = Number(opt('-j', '3'));
+const jobsByMemory = Math.min(3, Math.max(1, Math.floor(totalmem() / 2 ** 30 / 8)));
+const jobs = Number(opt('-j', String(jobsByMemory)));
 const model = opt('--model', quick ? 'haiku' : 'sonnet');
 const here = new URL('.', import.meta.url).pathname;
 const people = readdirSync(join(here, 'people')).filter((f) => f.endsWith('.md')).map((f) => f.replace(/\.md$/, '')).sort();
