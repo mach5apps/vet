@@ -238,6 +238,9 @@ async function start(r: Run, clean: boolean) {
   throw new StepError(`the app did not start${r.ready ? ` (no ${r.ready})` : ''}: ${last}`);
 }
 
+/** A swipe's start and end, as fractions of the element's frame: across its middle, 80% to 20%. */
+const SWIPES = { left: [0.8, 0.5, 0.2, 0.5], right: [0.2, 0.5, 0.8, 0.5], up: [0.5, 0.8, 0.5, 0.2], down: [0.5, 0.2, 0.5, 0.8] } as const;
+
 /** One step, as vet's Maestro flows do it. */
 export async function step(r: Run, s: Step, first: boolean, expectId: () => string) {
   switch (s.kind) {
@@ -249,6 +252,14 @@ export async function step(r: Run, s: Step, first: boolean, expectId: () => stri
     case 'tap': {
       await reach(r, s.target);
       await must(r, ['tap', ...('id' in s.target ? ['--id', s.target.id] : ['--contains', s.target.text])], `tap ${say(s.target)}`);
+      return;
+    }
+    case 'swipe': {
+      const e = await reach(r, s.target);
+      const { x, y, w, h } = e.frame;
+      const [fx, fy, tx, ty] = SWIPES[s.dir];
+      const at = (n: number) => String(Math.round(n));
+      await must(r, ['swipe', at(x + w * fx), at(y + h * fy), at(x + w * tx), at(y + h * ty), '--ms', '300'], `swipe ${say(s.target)} ${s.dir}`);
       return;
     }
     case 'see':

@@ -24,6 +24,7 @@
 export type Step =
   | { kind: 'open'; route: string }
   | { kind: 'tap'; target: Target }
+  | { kind: 'swipe'; target: Target; dir: Dir }
   | { kind: 'see'; target: Target; text?: string }
   | { kind: 'gone'; target: Target }
   | { kind: 'label'; target: Target; text: string }
@@ -43,6 +44,10 @@ export type Op = '==' | '!=' | '>' | '>=' | '<' | '<=';
 const OPS: Op[] = ['==', '!=', '>', '>=', '<', '<='];
 
 export type Target = { id: string } | { text: string };
+
+/** Which way a finger moves across an element: `swipe row left` reveals a row's action on its right. */
+export type Dir = 'left' | 'right' | 'up' | 'down';
+const DIRS: Dir[] = ['left', 'right', 'up', 'down'];
 
 const UNITS: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
 
@@ -65,6 +70,11 @@ export function parseStep(line: string): Step {
       return { kind: 'open', route: arg || '/' };
     case 'tap':
       return { kind: 'tap', target: target(rest[0]) };
+    case 'swipe': {
+      const dir = rest[1] as Dir;
+      if (!rest[0] || !DIRS.includes(dir)) throw new Error(`swipe takes a target and a way, left, right, up or down, like "swipe row-0 left", got "${trimmed}"`);
+      return { kind: 'swipe', target: target(rest[0]), dir };
+    }
     case 'see':
       return { kind: 'see', target: target(rest[0]), text: rest[1] ? unquote(rest.slice(1).join(' ')) : undefined };
     case 'gone':
@@ -107,7 +117,7 @@ export function parseStep(line: string): Step {
       return { kind: 'expect', path, op: op as Op, value };
     }
     default:
-      throw new Error(`Unknown step "${trimmed}". Steps: open, tap, see, gone, label, enabled, disabled, checked, unchecked, type, clock, hide, show, wait, reload, state, shot, expect.`);
+      throw new Error(`Unknown step "${trimmed}". Steps: open, tap, swipe, see, gone, label, enabled, disabled, checked, unchecked, type, clock, hide, show, wait, reload, state, shot, expect.`);
   }
 }
 

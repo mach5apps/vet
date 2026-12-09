@@ -41,6 +41,12 @@ describe('maestro', () => {
     expect(y).toContain('- eraseText\n- inputText: "90"');
   });
 
+  test('swipe <target> <way>: reached, then swiped from the element', () => {
+    const y = maestroFlow('f', ['swipe row-0 left'], t);
+    expect(y).toContain('- scrollUntilVisible:\n    element:\n      id: "row-0"\n    timeout: 10000\n- swipe:\n    from:\n      id: "row-0"\n    direction: LEFT');
+    expect(() => maestroFlow('f', ['swipe row-0 sideways'], t)).toThrow('swipe takes a target and a way');
+  });
+
   test('see <id> "text" passes when the text is on the element or on one of its children', () => {
     const y = maestroFlow('f', ['see place-visit-0 "Ask for it spicy."'], t);
     // The element's own text first; when it isn't there, a child's.

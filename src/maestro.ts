@@ -172,6 +172,7 @@ export function maestroFlow(name: string, lines: string[], t: MaestroTarget): st
         break;
       }
       case 'tap': out.push(reach(s.target), '- tapOn:', sel(s.target)); break;
+      case 'swipe': out.push(reach(s.target), '- swipe:', '    from:', sel(s.target, undefined, 6), `    direction: ${s.dir.toUpperCase()}`); break;
       // A phone shows one screenful: scroll to the element first, as the browser's page shows it all.
       case 'see':
         out.push(reach(s.target));
