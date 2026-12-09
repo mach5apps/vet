@@ -173,20 +173,22 @@ export function maestroFlow(name: string, lines: string[], t: MaestroTarget): st
       }
       case 'tap': out.push(reach(s.target), '- tapOn:', sel(s.target)); break;
       case 'swipe': out.push(reach(s.target), '- swipe:', '    from:', sel(s.target, undefined, 6), `    direction: ${s.dir.toUpperCase()}`); break;
+      // A phone shows one screenful: scroll to the element first, as the browser's page shows it all.
       case 'see':
+        out.push(reach(s.target));
         if ('id' in s.target && s.text !== undefined) out.push(...seeWithin(s.target.id, s.text));
         else out.push('- assertVisible:', sel(s.target, s.text));
         break;
       case 'gone': out.push('- assertNotVisible:', sel(s.target)); break;
-      case 'label': out.push('- assertVisible:', sel(s.target, s.text)); break;
+      case 'label': out.push(reach(s.target), '- assertVisible:', sel(s.target, s.text)); break;
       case 'type': out.push(reach(s.target), '- tapOn:', sel(s.target), '- eraseText', `- inputText: ${q(s.text)}`); break;
       case 'enabled':
       case 'disabled':
-        out.push('- assertVisible:', sel(s.target), `    enabled: ${s.kind === 'enabled'}`);
+        out.push(reach(s.target), '- assertVisible:', sel(s.target), `    enabled: ${s.kind === 'enabled'}`);
         break;
       case 'checked':
       case 'unchecked':
-        out.push('- assertVisible:', sel(s.target), `    checked: ${s.kind === 'checked'}`);
+        out.push(reach(s.target), '- assertVisible:', sel(s.target), `    checked: ${s.kind === 'checked'}`);
         break;
       case 'wait': out.push('- waitForAnimationToEnd:', `    timeout: ${s.ms}`); break;
       case 'reload': out.push('- runFlow: _vet/relaunch.yaml'); break;

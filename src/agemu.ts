@@ -168,6 +168,9 @@ async function reach(r: Run, target: Target): Promise<Element> {
   }
 }
 
+/** Before a check: scrolled to the target if it's further down; the check itself says what's wrong. */
+const near = (r: Run, target: Target) => reach(r, target).catch(() => {});
+
 /** iOS's alert over a custom-scheme link: its Open button, when it's on screen. */
 export function openAlertButton(t: Tree): Element | undefined {
   let titled = false;
@@ -260,9 +263,11 @@ export async function step(r: Run, s: Step, first: boolean, expectId: () => stri
       return;
     }
     case 'see':
+      await near(r, s.target);
       await until(r, `no ${say(s.target)}${s.text ? ` holding "${s.text}"` : ''} on screen`, (t) => matches(t, s.target).find((e) => s.text === undefined || within(e, s.text)));
       return;
     case 'label':
+      await near(r, s.target);
       await until(r, `no ${say(s.target)} labelled "${s.text}"`, (t) => matches(t, s.target).find((e) => (e.label ?? '').includes(s.text)));
       return;
     case 'gone':
@@ -270,10 +275,12 @@ export async function step(r: Run, s: Step, first: boolean, expectId: () => stri
       return;
     case 'enabled':
     case 'disabled':
+      await near(r, s.target);
       await until(r, `${say(s.target)} is not ${s.kind}`, (t) => matches(t, s.target).find((e) => (e.enabled !== false) === (s.kind === 'enabled')));
       return;
     case 'checked':
     case 'unchecked':
+      await near(r, s.target);
       await until(r, `${say(s.target)} is not ${s.kind}`, (t) => matches(t, s.target).find((e) => !!e.checked === (s.kind === 'checked')));
       return;
     case 'type': {

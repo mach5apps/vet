@@ -69,6 +69,16 @@ describe('maestro', () => {
     );
     // Without text, or by text alone, it is one assertion as before.
     expect(maestroFlow('f', ['see place-visit-0'], t)).toContain('- assertVisible:\n    id: "place-visit-0"\n');
+  });
+
+  test('on a device, see and the other checks scroll to their element first, as tap does', () => {
+    const scrollTo = (id: string) => `- scrollUntilVisible:\n    element:\n      id: "${id}"\n    timeout: 10000\n`;
+    for (const step of ['see far', 'see far "Hi"', 'label far "Hi"', 'enabled far', 'disabled far', 'checked far', 'unchecked far']) {
+      const y = maestroFlow('f', [step], t);
+      expect(y).toContain(`# ${step}\n${scrollTo('far')}`);
+    }
+    // gone doesn't: scrolling can't show what isn't there.
+    expect(maestroFlow('f', ['gone far'], t)).not.toContain('scrollUntilVisible');
     expect(maestroFlow('f', ['see "Saved"'], t)).toContain('- assertVisible:\n    text: "(?s).*Saved.*"\n');
   });
 
