@@ -371,8 +371,10 @@ launch that hangs. `reload` stops the app and starts it the same way without cle
 opens the flow's last `open` route again, as a page reload keeps its route. A screen the flow
 reached by taps since can't be known: `open` it after the `reload`.
 
-Before it acts on or checks an element, a step scrolls until the element is on screen (up to 30 s:
-each swipe and look takes about 2 s on an emulator's debug build). Maestro swipes from the middle
+Before it acts on or checks an element, a step waits up to 3 s for it where it is (a screen still
+opening after a tap would otherwise be scrolled past a target at its top), then scrolls down until
+it is on screen (up to 60 s: each swipe and look takes about 2 s on an emulator's debug build).
+`type` erases up to 500 characters before it types (Maestro's own default is 50). Maestro swipes from the middle
 of the screen, where an Android keyboard sits, so after a `type` each scroll first hides the keyboard
 when vet device says it's up (`dumpsys input_method`). It asks rather than always hiding it, since
 Maestro's `hideKeyboard` presses Back. `see <id> "text"` checks the element's own text first,

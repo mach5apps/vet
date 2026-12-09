@@ -82,11 +82,24 @@ const seeWithin = (id: string, text: string) => [
 /**
  * Scrolls until the target is on screen, as Playwright does before it acts on an element: Maestro
  * only finds what is on screen, so a button below the fold (or under the keyboard) is "not found".
- * Returns as soon as it is there, so the timeout only bounds a long way down: on an emulator's
- * debug build each swipe and look takes about 2 s, and 10 s stopped short of a list's 50th row
+ * First it waits up to 3 s for the target where it is: a screen still opening after a tap would
+ * otherwise be scrolled before it draws, past a target at its top (Maestro only scrolls down). The
+ * scroll stops as soon as the target shows, so its timeout only bounds a long way down: on an
+ * emulator's debug build each swipe and look takes about 2 s, and a list's 50th row took over 30 s
  * (vet#27).
  */
-const reachOnly = (t: Target) => ['- scrollUntilVisible:', '    element:', sel(t, undefined, 6), '    timeout: 30000'].join('\n');
+const reachOnly = (t: Target) =>
+  [
+    '- extendedWaitUntil:',
+    '    visible:',
+    sel(t, undefined, 6),
+    '    timeout: 3000',
+    '    optional: true',
+    '- scrollUntilVisible:',
+    '    element:',
+    sel(t, undefined, 6),
+    '    timeout: 60000',
+  ].join('\n');
 
 /**
  * Before scrolling, after the flow has typed: Maestro swipes from the middle of the screen, where an
@@ -94,6 +107,9 @@ const reachOnly = (t: Target) => ['- scrollUntilVisible:', '    element:', sel(t
  * is hidden first, only when vet device says it is up: Maestro's hideKeyboard presses Back, which
  * would leave the screen if it weren't.
  */
+/** How many characters `type` erases before it types: more than a field in a flow holds. */
+const ERASE = 500;
+
 const HIDE_KEYBOARD = [
   '- runFlow:',
   '    when:',
@@ -218,7 +234,8 @@ export function maestroFlow(name: string, lines: string[], t: MaestroTarget): st
       case 'gone': out.push('- assertNotVisible:', sel(s.target)); break;
       case 'label': out.push(reach(s.target), '- assertVisible:', sel(s.target, s.text)); break;
       case 'type':
-        out.push(reach(s.target), '- tapOn:', sel(s.target), '- eraseText', `- inputText: ${q(s.text)}`);
+        // Maestro erases 50 characters unless told more: a longer value kept its start.
+        out.push(reach(s.target), '- tapOn:', sel(s.target), '- eraseText:', `    charactersToErase: ${ERASE}`, `- inputText: ${q(s.text)}`);
         typed = true;
         break;
       case 'enabled':

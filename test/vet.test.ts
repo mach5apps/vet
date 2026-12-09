@@ -44,12 +44,12 @@ describe('maestro', () => {
     expect(y).toContain('openLink: "x://settings"');
     expect(y).toContain('id: "reset"');
     expect(y).toContain('text: "(?s).*Reset progress\\\\?.*"');
-    expect(y).toContain('- eraseText\n- inputText: "90"');
+    expect(y).toContain('- eraseText:\n    charactersToErase: 500\n- inputText: "90"');
   });
 
   test('swipe <target> <way>: reached, then swiped from the element', () => {
     const y = maestroFlow('f', ['swipe row-0 left'], t);
-    expect(y).toContain('- scrollUntilVisible:\n    element:\n      id: "row-0"\n    timeout: 30000\n- swipe:\n    from:\n      id: "row-0"\n    direction: LEFT');
+    expect(y).toContain('- scrollUntilVisible:\n    element:\n      id: "row-0"\n    timeout: 60000\n- swipe:\n    from:\n      id: "row-0"\n    direction: LEFT');
     expect(() => maestroFlow('f', ['swipe row-0 sideways'], t)).toThrow('swipe takes a target and a way');
   });
 
@@ -83,7 +83,8 @@ describe('maestro', () => {
   });
 
   test('on a device, see and the other checks scroll to their element first, as tap does', () => {
-    const scrollTo = (id: string) => `- scrollUntilVisible:\n    element:\n      id: "${id}"\n    timeout: 30000\n`;
+    const scrollTo = (id: string) =>
+      `- extendedWaitUntil:\n    visible:\n      id: "${id}"\n    timeout: 3000\n    optional: true\n- scrollUntilVisible:\n    element:\n      id: "${id}"\n    timeout: 60000\n`;
     for (const step of ['see far', 'see far "Hi"', 'label far "Hi"', 'enabled far', 'disabled far', 'checked far', 'unchecked far']) {
       const y = maestroFlow('f', [step], t);
       expect(y).toContain(`# ${step}\n${scrollTo('far')}`);
@@ -93,10 +94,16 @@ describe('maestro', () => {
     expect(maestroFlow('f', ['see "Saved"'], t)).toContain('- assertVisible:\n    text: "(?s).*Saved.*"\n');
   });
 
+  test('before scrolling, a step waits a moment for its target where it is: a screen still opening is not scrolled past it', () => {
+    expect(maestroFlow('f', ['tap menu'], t)).toContain(
+      '# tap menu\n- extendedWaitUntil:\n    visible:\n      id: "menu"\n    timeout: 3000\n    optional: true\n- scrollUntilVisible:\n    element:\n      id: "menu"\n    timeout: 60000\n- tapOn:',
+    );
+  });
+
   test('tap and type scroll their target into view first, as Playwright does', () => {
     const y = maestroFlow('f', ['tap save', 'type note hi'], t);
-    expect(y).toContain('- scrollUntilVisible:\n    element:\n      id: "save"\n    timeout: 30000\n- tapOn:\n    id: "save"');
-    expect(y).toContain('- scrollUntilVisible:\n    element:\n      id: "note"\n    timeout: 30000\n- tapOn:\n    id: "note"\n- eraseText');
+    expect(y).toContain('- scrollUntilVisible:\n    element:\n      id: "save"\n    timeout: 60000\n- tapOn:\n    id: "save"');
+    expect(y).toContain('- scrollUntilVisible:\n    element:\n      id: "note"\n    timeout: 60000\n- tapOn:\n    id: "note"\n- eraseText:\n    charactersToErase: 500');
   });
 
   test('the first open / is the launch itself', () => {
@@ -149,14 +156,14 @@ describe('maestro', () => {
       '            true: ${output.vetKeyboard}',
       '          commands:',
       '            - hideKeyboard',
-      '- scrollUntilVisible:',
+      '- extendedWaitUntil:',
     ].join('\n');
     const y = maestroFlow('f', ['tap a', 'type note hi', 'tap save', 'open /x', 'tap b'], at);
     expect(y.split(hide).length).toBe(2);
     expect(y).toContain(`# tap save\n${hide}`);
     // Before any typing, and after a new screen opens, there's no keyboard to hide.
-    expect(y).toContain('# tap a\n- scrollUntilVisible:');
-    expect(y).toContain('# tap b\n- scrollUntilVisible:');
+    expect(y).toContain('# tap a\n- extendedWaitUntil:');
+    expect(y).toContain('# tap b\n- extendedWaitUntil:');
     // Without vet device to say whether the keyboard is up, nothing is pressed: hideKeyboard presses Back.
     expect(maestroFlow('f', ['type note hi', 'tap save'], t)).not.toContain('hideKeyboard');
   });
