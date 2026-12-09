@@ -374,10 +374,11 @@ reached by taps since can't be known: `open` it after the `reload`.
 Before it acts on or checks an element, a step waits up to 3 s for it where it is (a screen still
 opening after a tap would otherwise be scrolled past a target at its top), then scrolls down until
 it is on screen (up to 60 s: each swipe and look takes about 2 s on an emulator's debug build).
-`type` erases up to 500 characters before it types (Maestro's own default is 50). Maestro swipes from the middle
-of the screen, where an Android keyboard sits, so after a `type` each scroll first hides the keyboard
-when vet device says it's up (`dumpsys input_method`). It asks rather than always hiding it, since
-Maestro's `hideKeyboard` presses Back. `see <id> "text"` checks the element's own text first,
+`type` moves the cursor to the end of the field (Ctrl+End, from vet device on Android: a tap leaves
+it where it landed), then erases up to 500 characters before it types (Maestro's own default is 50). Maestro swipes from the middle
+of the screen, where an Android keyboard sits, so after a `type` each scroll first has vet device put the keyboard away
+when it's up (`dumpsys input_method`), with Escape: Maestro's `hideKeyboard` presses Back, which
+also leaves the screen. `see <id> "text"` checks the element's own text first,
 then its children's.
 
 On Android 17 (SDK 37, the image agemu makes), a debug build can't reach Metro without

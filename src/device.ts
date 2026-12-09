@@ -266,12 +266,6 @@ function collectBaselines(outDir: string, baselines: string, log: (s: string) =>
 }
 
 /**
- * Where the app's dev build answers `expect` steps for one run: it POSTs to /expect/<id>, and the
- * flow's script GETs the same path, held open until the answer comes (or 8 s pass). GET /keyboard
- * says whether the device's keyboard is up, for a flow about to scroll (`keyboard`, when vet can
- * tell; otherwise never).
- */
-/**
  * The flows a device run runs: those asked for (all, when none are), less those whose
  * `# platforms:` header doesn't name this platform, which are `left` (vet#38).
  */
@@ -282,12 +276,36 @@ export function deviceFlows(all: Record<string, string>, asked: string[], platfo
   return { names: wanted.filter(runs), left: wanted.filter((n) => !runs(n)) };
 }
 
-/** Whether the Android device's soft keyboard is showing. Filtered on the device: the whole dump is over 1 MB. */
-function androidKeyboardUp(bin: string, device: string): boolean {
-  return /mInputShown=true/.test(adb(bin, ['-s', device, 'shell', 'dumpsys input_method | grep mInputShown']).out);
+/** What vet device does on the device for a flow, where it can (Android): see the routes in answerServer. */
+export interface DeviceKeys {
+  /** Puts the keyboard away if it's up; says whether it was. */
+  hideKeyboard(): boolean;
+  /** Moves the focused field's cursor to the end of its text. */
+  fieldEnd(): void;
 }
 
-export function answerServer(keyboard?: () => boolean) {
+/**
+ * Android's: the keyboard put away with Escape (Back would also leave the screen), and the cursor
+ * moved with Ctrl+End. The input dump is over 1 MB: filtered on the device.
+ */
+const androidKeys = (bin: string, device: string): DeviceKeys => ({
+  hideKeyboard() {
+    const up = /mInputShown=true/.test(adb(bin, ['-s', device, 'shell', 'dumpsys input_method | grep mInputShown']).out);
+    if (up) adb(bin, ['-s', device, 'shell', 'input', 'keyevent', '111']);
+    return up;
+  },
+  fieldEnd() {
+    adb(bin, ['-s', device, 'shell', 'input', 'keycombination', '113', '123']);
+  },
+});
+
+/**
+ * Where the app's dev build answers `expect` steps for one run: it POSTs to /expect/<id>, and the
+ * flow's script GETs the same path, held open until the answer comes (or 8 s pass). Where vet can
+ * act on the device (`keys`): POST /keyboard/hide puts the keyboard away for a flow about to scroll,
+ * and says whether it was up; POST /field/end moves the cursor to the end before `type` erases.
+ */
+export function answerServer(keys?: DeviceKeys) {
   const answers = new Map<string, unknown>();
   const waiting = new Map<string, (a: unknown) => void>();
   const server = Bun.serve({
@@ -295,7 +313,11 @@ export function answerServer(keyboard?: () => boolean) {
     hostname: '127.0.0.1',
     async fetch(req) {
       const path = new URL(req.url).pathname;
-      if (path === '/keyboard') return Response.json({ shown: keyboard?.() ?? false });
+      if (path === '/keyboard/hide') return Response.json({ hidden: keys?.hideKeyboard() ?? false });
+      if (path === '/field/end') {
+        keys?.fieldEnd();
+        return Response.json({ ok: true });
+      }
       const id = decodeURIComponent(path.replace(/^\/expect\//, ''));
       if (req.method === 'POST') {
         const a = await req.json().catch(() => ({ ok: false, message: 'the app sent an answer vet could not read' }));
@@ -345,8 +367,8 @@ export async function deviceRun(cfg: Loaded, o: DeviceOptions): Promise<Result[]
     if (r.status !== 0) return [{ name: 'device before', ok: false, ms: Date.now() - started, findings: [], failing: 1, output: `${native.before.join(' ')} exited ${r.status}\n${(r.stdout ?? '') + (r.stderr ?? '')}`.trim() }];
   }
 
-  // Android says whether its keyboard is up (vet#35); the simulator's never covers a scroll the same way.
-  const answers = answerServer(o.platform === 'android' ? () => androidKeyboardUp(t.adb!, t.device) : undefined);
+  // Android's keyboard covers where Maestro scrolls (vet#35); the simulator's never does the same.
+  const answers = answerServer(o.platform === 'android' ? androidKeys(t.adb!, t.device) : undefined);
   const reversed: number[] = [];
   try {
     return await runFlows(cfg, o, t, { maestro, javaHome, answers, reversed, env, started });

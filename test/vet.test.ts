@@ -100,6 +100,14 @@ describe('maestro', () => {
     );
   });
 
+  test('type erases from the end of the field, wherever the tap put the cursor (vet device)', () => {
+    const y = maestroFlow('f', ['type note hi'], { ...t, vetUrl: 'http://127.0.0.1:9999' });
+    expect(y).toContain(
+      '- tapOn:\n    id: "note"\n- runFlow:\n    when:\n      platform: Android\n    commands:\n      - runScript: _vet/field-end.js\n- eraseText:\n    charactersToErase: 500\n',
+    );
+    expect(maestroFlow('f', ['type note hi'], t)).not.toContain('field-end');
+  });
+
   test('tap and type scroll their target into view first, as Playwright does', () => {
     const y = maestroFlow('f', ['tap save', 'type note hi'], t);
     expect(y).toContain('- scrollUntilVisible:\n    element:\n      id: "save"\n    timeout: 60000\n- tapOn:\n    id: "save"');
@@ -143,29 +151,19 @@ describe('maestro', () => {
     expect(maestroFlow('f', ['open /settings', 'open /', 'reload'], t).split('# reload\n')[1]).toBe('- runFlow: _vet/relaunch.yaml\n');
   });
 
-  test('after typing, a step that scrolls hides the keyboard first, only when it is up (vet#35)', () => {
+  test('after typing, a step that scrolls has vet device put the keyboard away first (vet#35)', () => {
     const at = { ...t, vetUrl: 'http://127.0.0.1:9999' };
-    const hide = [
-      '- runFlow:',
-      '    when:',
-      '      platform: Android',
-      '    commands:',
-      '      - runScript: _vet/keyboard.js',
-      '      - runFlow:',
-      '          when:',
-      '            true: ${output.vetKeyboard}',
-      '          commands:',
-      '            - hideKeyboard',
-      '- extendedWaitUntil:',
-    ].join('\n');
+    const hide = ['- runFlow:', '    when:', '      platform: Android', '    commands:', '      - runScript: _vet/keyboard.js', '- extendedWaitUntil:'].join('\n');
     const y = maestroFlow('f', ['tap a', 'type note hi', 'tap save', 'open /x', 'tap b'], at);
     expect(y.split(hide).length).toBe(2);
     expect(y).toContain(`# tap save\n${hide}`);
-    // Before any typing, and after a new screen opens, there's no keyboard to hide.
+    // Before any typing, and after a new screen opens, there's no keyboard to put away.
     expect(y).toContain('# tap a\n- extendedWaitUntil:');
     expect(y).toContain('# tap b\n- extendedWaitUntil:');
-    // Without vet device to say whether the keyboard is up, nothing is pressed: hideKeyboard presses Back.
-    expect(maestroFlow('f', ['type note hi', 'tap save'], t)).not.toContain('hideKeyboard');
+    // Never Maestro's hideKeyboard: it presses Back, which leaves the screen.
+    expect(y).not.toContain('hideKeyboard');
+    // Without vet device to do it, nothing.
+    expect(maestroFlow('f', ['type note hi', 'tap save'], t)).not.toContain('keyboard.js');
   });
 
   test('reload relaunches keeping the save; hide and show leave and come back', () => {
@@ -232,17 +230,28 @@ describe('device', () => {
     expect(() => deviceFlows(all, ['nope'], 'android')).toThrow('No flow "nope"');
   });
 
-  test('says whether the keyboard is up, for a flow about to scroll (vet#35)', async () => {
-    let shown = true;
-    const a = answerServer(() => shown);
-    const ask = async () => (await fetch(`http://127.0.0.1:${a.port}/keyboard`)).json();
-    expect(await ask()).toEqual({ shown: true });
-    shown = false;
-    expect(await ask()).toEqual({ shown: false });
+  test('puts the keyboard away for a flow about to scroll, and says whether it was up (vet#35)', async () => {
+    let up = true;
+    let ends = 0;
+    const a = answerServer({
+      hideKeyboard: () => {
+        const was = up;
+        up = false;
+        return was;
+      },
+      fieldEnd: () => {
+        ends++;
+      },
+    });
+    const hide = async (port: number) => (await fetch(`http://127.0.0.1:${port}/keyboard/hide`, { method: 'POST' })).json();
+    expect(await hide(a.port)).toEqual({ hidden: true });
+    expect(await hide(a.port)).toEqual({ hidden: false });
+    await fetch(`http://127.0.0.1:${a.port}/field/end`, { method: 'POST' });
+    expect(ends).toBe(1);
     a.stop();
-    // A device vet can't ask (iOS): never up, so nothing is pressed.
+    // A device vet can't do it on (iOS): nothing.
     const b = answerServer();
-    expect(await (await fetch(`http://127.0.0.1:${b.port}/keyboard`)).json()).toEqual({ shown: false });
+    expect(await hide(b.port)).toEqual({ hidden: false });
     b.stop();
   });
 
