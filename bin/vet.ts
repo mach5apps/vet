@@ -11,7 +11,7 @@ import { init } from '../src/init';
 import { defaultBase } from '../src/git';
 import { flowFiles, planFromGit, testFiles, type Plan } from '../src/plan';
 import { Cache, type Trust } from '../src/cache';
-import { command, line, modulesOf, report, runAll, type Job, type Result } from '../src/run';
+import { command, jobs, line, modulesOf, report, runAll, type Job, type Result } from '../src/run';
 import { flowJob, screenJob } from '../src/screens';
 import { ensureServer, stop, stopServer } from '../src/server';
 import { parseFlow, parseStep } from '../src/steps';
@@ -124,11 +124,13 @@ let before: Result[] = [];
 let served: Served | undefined;
 /** How the server the browser jobs used came up: fresh for this run (a new build counts), or warm from an earlier one. */
 let trust: Trust = 'warm';
+/** Whether the browser jobs check the prebuilt bundle, which takes more jobs at once (run.ts jobs). */
+let builtRun = false;
 
 /** The app's address for `serve`; undefined when the web build failed (its result says why). */
 async function appUrl(cfg: Loaded, serve: Serve): Promise<string | undefined> {
   if (serve === 'built') {
-    const b = await buildWeb(cfg);
+    const b = await buildWeb(cfg, opts['no-cache'] ? undefined : cacheOf(cfg).commandKey([...cfg.web!.build!.command, JSON.stringify(cfg.web!.build!.env ?? {}), JSON.stringify(cfg.web!.env ?? {})]));
     before.push(b);
     say(line(b));
     if (!b.ok) return undefined;
@@ -173,6 +175,7 @@ async function browserJobs(cfg: Loaded, screens: string[], flows: string[], serv
   };
   // A pass on the built bundle and one on the dev server are different passes.
   const kind = serve === 'built' ? `built:${JSON.stringify(cfg.web?.build)}` : 'dev';
+  builtRun = serve === 'built';
   const c = cacheOf(cfg);
   const guard = (job: Job): Job => ({
     ...job,
@@ -226,7 +229,7 @@ async function execute(cfg: Loaded, commands: Job[], browser: () => Promise<Job[
   const names = new Set<string>();
   const web = browser().then((b) => {
     for (const j of b) names.add(j.name);
-    return runAll(cfg, fromCache(cfg, b, fresh), { limit, retry: true, onDone });
+    return runAll(cfg, fromCache(cfg, b, fresh), { limit: limit ?? jobs(builtRun), retry: true, onDone });
   });
   try {
     const [c, w] = [await cmd, await web];

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import type { Browser, BrowserContext, Locator, Page } from 'playwright-core';
 
 import type { Loaded } from './config';
+import { idle } from './run';
 import type { Step, Target } from './steps';
 
 let browser: Promise<Browser> | undefined;
@@ -38,7 +39,14 @@ export interface Session {
    * read them (no dev registry, as in a production bundle).
    */
   modules: Set<string> | null;
+  /** Milliseconds spent per kind of step (open, tap, see, check...): where a job's time goes (the "browser time" line). */
+  spent: Record<string, number>;
 }
+
+/** Adds `ms` to the session's time for `kind`. */
+export const spend = (s: Session, kind: string, ms: number) => {
+  s.spent[kind] = (s.spent[kind] ?? 0) + ms;
+};
 
 /** Adds the modules the page's bundle registered (Metro dev: `__r.getModules()`) to the session's. */
 export async function collect(s: Session): Promise<void> {
@@ -67,6 +75,7 @@ export async function collect(s: Session): Promise<void> {
 }
 
 export async function open(cfg: Loaded, url: string): Promise<Session> {
+  const t = performance.now();
   const b = await launch();
   const context = await b.newContext({ viewport: cfg.viewport, deviceScaleFactor: 1, reducedMotion: 'reduce', timezoneId: cfg.timezone });
   const page = await context.newPage();
@@ -76,7 +85,7 @@ export async function open(cfg: Loaded, url: string): Promise<Session> {
     if (m.type() === 'error') errors.push(m.text());
   });
   page.setDefaultTimeout(8000);
-  const s: Session = { context, page, errors, shots: [], modules: new Set() };
+  const s: Session = { context, page, errors, shots: [], modules: new Set(), spent: { context: performance.now() - t } };
   (s as Session & { base: string }).base = url;
   return s;
 }
@@ -115,6 +124,15 @@ async function settle(page: Page) {
 }
 
 export async function run(cfg: Loaded, s: Session, step: Step): Promise<void> {
+  const t = performance.now();
+  try {
+    await runStep(cfg, s, step);
+  } finally {
+    spend(s, step.kind, performance.now() - t);
+  }
+}
+
+async function runStep(cfg: Loaded, s: Session, step: Step): Promise<void> {
   const { page } = s;
   const base = (s as Session & { base: string }).base;
   switch (step.kind) {
@@ -208,7 +226,8 @@ export async function run(cfg: Loaded, s: Session, step: Step): Promise<void> {
       await settle(page);
       return;
     case 'wait':
-      await page.waitForTimeout(step.ms);
+      // A fixed wait lets the app's own timers run: it holds no core, so another job runs meanwhile.
+      await idle(() => page.waitForTimeout(step.ms));
       return;
     case 'reload':
       // A navigation the app started a moment ago can abort the reload, or be the page reloaded:
