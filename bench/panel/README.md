@@ -21,7 +21,8 @@ bun bench/panel/round.ts --app driftlight --round r3 --designer --app-dir ../dri
 Every person-day is one `claude -p` session on your Claude Code login. On a Claude plan nothing is
 billed (the `$` claude prints is an API-price estimate); sessions count toward the plan's usage limits.
 `--plan` prints the sessions and starts none. To spend less: `--quick` (first day only, Haiku),
-`--scenario two-days`, `--people p2,p3`, or `-j 2`. Runs default to 1; use `--runs 2` or `3` to confirm
+`--scenario two-days`, or `--people p2,p3`. Sessions run one per 8 GB of RAM at a time, at most 3
+(each is a `claude -p` and a Chromium, about 2 GB; an 8 GB laptop runs one); `-j n` to choose. Runs default to 1; use `--runs 2` or `3` to confirm
 a finding, since one run swings a lot.
 
 ## In the hillclimb loop
