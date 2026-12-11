@@ -661,7 +661,8 @@ describe('merge conflicts', () => {
 });
 
 describe('running jobs', async () => {
-  const { jobs, runAll } = await import('../src/run');
+  const { idle, jobs, runAll, Slots } = await import('../src/run');
+  type Job = import('../src/run').Job;
   const cfg = { allow: [] } as unknown as Parameters<typeof runAll>[0];
   const job = (name: string, outcomes: boolean[]) => {
     let n = 0;
@@ -692,9 +693,77 @@ describe('running jobs', async () => {
   });
 
   test('at least one job at a time, whatever the machine', () => {
-    expect(jobs(0)).toBe(1);
-    expect(jobs(3)).toBe(3);
+    const GB = 2 ** 30;
+    expect(jobs(false, 0, 16 * GB)).toBe(1);
+    expect(jobs(false, 3, 16 * GB)).toBe(3);
+    expect(jobs(false, 8, 8 * GB)).toBe(4);
+    expect(jobs(false, 4, 1 * GB)).toBe(1);
     expect(jobs()).toBeGreaterThanOrEqual(1);
+  });
+
+  test('the prebuilt bundle takes two jobs per core, as memory allows', () => {
+    const GB = 2 ** 30;
+    expect(jobs(true, 4, 16 * GB)).toBe(8);
+    expect(jobs(true, 8, 8 * GB)).toBe(5);
+    expect(jobs(true, 0, 16 * GB)).toBe(1);
+  });
+
+  test('a job that waits gives its place to the next, and comes back ahead of jobs not yet started', async () => {
+    const slots = new Slots(1);
+    const order: string[] = [];
+    let release!: () => void;
+    const waiting = new Promise<void>((r) => {
+      release = r;
+    });
+    const a = (async () => {
+      await slots.take();
+      order.push('a starts');
+      await slots.idle(() => waiting);
+      order.push('a back');
+      slots.give();
+    })();
+    const b = (async () => {
+      await slots.take();
+      order.push('b starts');
+      release();
+      await Bun.sleep(5);
+      order.push('b ends');
+      slots.give();
+    })();
+    const c = (async () => {
+      await slots.take();
+      order.push('c starts');
+      slots.give();
+    })();
+    await Promise.all([a, b, c]);
+    // b ran while a waited; a came back before c, which hadn't started.
+    expect(order).toEqual(['a starts', 'b starts', 'b ends', 'a back', 'c starts']);
+  });
+
+  test('a fixed wait inside a run lets another job work', async () => {
+    let busy = 0;
+    let most = 0;
+    const work = (name: string, waits: boolean): Job => ({
+      name,
+      async run() {
+        busy++;
+        most = Math.max(most, busy);
+        if (waits) await idle(async () => {
+          busy--;
+          await Bun.sleep(30);
+          busy++;
+        });
+        else await Bun.sleep(10);
+        busy--;
+        return { ok: true, findings: [] };
+      },
+    });
+    const t = Date.now();
+    const rs = await runAll(cfg, [work('flow w', true), work('flow x', false), work('flow y', false)], { limit: 1 });
+    expect(rs.every((r) => r.ok)).toBe(true);
+    // Never more than one working at once, and the two short jobs ran inside the long one's wait.
+    expect(most).toBe(1);
+    expect(Date.now() - t).toBeLessThan(55);
   });
 });
 
@@ -703,7 +772,7 @@ describe('the prebuilt web bundle', async () => {
   const app = mkdtempSync(join(tmpdir(), 'vet-built-'));
   afterAll(() => rmSync(app, { recursive: true, force: true }));
   const cfg = (command: string[]) =>
-    ({ appDir: app, web: { command: [], port: 0, env: { FROM_WEB: 'w' }, build: { command, dir: 'out', env: { FROM_BUILD: 'b' } } } }) as unknown as Parameters<typeof buildWeb>[0];
+    ({ appDir: app, stateDir: join(app, '.vet'), web: { command: [], port: 0, env: { FROM_WEB: 'w' }, build: { command, dir: 'out', env: { FROM_BUILD: 'b' } } } }) as unknown as Parameters<typeof buildWeb>[0];
   const script = (body: string) => ['bash', '-c', body];
 
   test('builds from the app into a fresh dir, with web.env under build.env', async () => {
@@ -714,6 +783,26 @@ describe('the prebuilt web bundle', async () => {
     expect(r.name).toBe('web build');
     expect(readFileSync(join(app, 'out', 'index.html'), 'utf8').trim()).toBe('wb');
     expect(existsSync(join(app, 'out', 'stale.js'))).toBe(false);
+  });
+
+  test('a build from the same files is used again; any other key builds afresh', async () => {
+    const counter = join(app, 'builds');
+    rmSync(counter, { force: true });
+    const c = cfg(script(`echo x >> ${counter} && mkdir -p out && echo app > out/index.html`));
+    const first = await buildWeb(c, 'k1');
+    expect(first.ok).toBe(true);
+    expect(first.cached).toBeUndefined();
+    const again = await buildWeb(c, 'k1');
+    expect(again.ok).toBe(true);
+    expect(again.cached).toBeDefined();
+    expect((await buildWeb(c, 'k2')).cached).toBeUndefined();
+    // No key (--no-cache): always builds.
+    expect((await buildWeb(c)).cached).toBeUndefined();
+    expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(3);
+    // A build that went missing is built again, whatever the stamp says.
+    await buildWeb(c, 'k3');
+    rmSync(join(app, 'out'), { recursive: true });
+    expect((await buildWeb(c, 'k3')).cached).toBeUndefined();
   });
 
   test('a failing build fails with its output; one that writes no index.html says so', async () => {

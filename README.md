@@ -85,8 +85,13 @@ that isn't ignored. Either fails the run at once, naming the files, before anyth
 `--json` prints a machine-readable report on every verb; every run also writes
 `.vet/last-<verb>.json`. Exit codes: 0 pass, 1 a check failed, 2 vet itself could not run.
 
-Screens and flows run in parallel: one browser job per core, but no more than one per 2 GB of
-memory, since each loads the whole app (`-j <n>` overrides). A screen or flow that fails runs once
+Screens and flows run in parallel: on the dev server one browser job per core, but no more than
+one per 2 GB of memory, since each loads the whole app; on the prebuilt bundle (below) two per core,
+one per 1.5 GB, since a job there mostly waits on frames (`-j <n>` overrides). A fixed `wait` step
+holds no place meanwhile: another job runs while the app's timers do. Every run that drove the
+browser ends with where that time went, by kind of step (`browser time 575s across jobs: tap 32%,
+open 13%, ...`); each result's `spent` in `--json` and `.vet/last-<verb>.json` has it per job.
+A screen or flow that fails runs once
 more, alone, after the rest. If it passes then, it passes as **flaky**: a `~` line, a count after
 PASS, `flaky` in `--json`, "pass (flaky)" in the proof. Fix flaky ones: load or a race in the flow
 or the app made it fail. One that fails twice fails.
@@ -166,12 +171,16 @@ web: {
 },
 ```
 
-`command` runs from the app with `web.env` and then `build.env`, into a `dir` vet empties first;
+`command` runs from the app with `web.env` and then `build.env`, into a `dir` vet empties first
+(unless the build there came from the same files: every file git sees in the app, the command and
+its environment; then it's used as it is, `✓ web build cached`, and `--no-cache` builds anyway);
 vet serves `dir` itself on a free port, answering every route that names no file with
 `index.html`. The build is a result of its own (`web build`); when it fails, no screen or flow
 runs. A production bundle needs no Metro to start and loads faster in every browser job:
 Driftlight's gate went from 64-67 s to 49 s, flows and screens about 22% faster (a 4-core
-container, Metro's cache warm; a cold cache adds about 20 s to the export).
+container, Metro's cache warm; a cold cache adds about 20 s to the export). Later, with 192 screens
+and flows: 213 s on the dev server, 96 s on the prebuilt bundle with 8 jobs (each job's app load
+1.5 s → 0.65 s with 4 at once).
 
 What changes: React's development warnings don't exist in a production build, so vet's
 console-error check no longer sees them; `affected` still runs on the dev server and does. The
